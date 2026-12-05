@@ -2,11 +2,19 @@ from __future__ import annotations
 from .generator import Generator
 from .job import Job
 import asyncio
+import logging
 import torch
 
 # Sentinel pushed to an AsyncJob's queue on cancellation so a consumer parked in queue.get() wakes up and
 # exits, rather than waiting forever for results that will no longer be produced
 _CANCELLED_SENTINEL = object()
+
+logger = logging.getLogger(__name__)
+
+import os as _ag_os, time as _ag_time
+_AG_DEC = float(_ag_os.environ.get("EXL3_SCHED_DEC", "0.001"))
+_AG_TH = float(_ag_os.environ.get("EXL3_SCHED_TH", "0.010"))
+_AG_FILE = _ag_os.environ.get("EXL3_SCHED_DEC_FILE", "")
 
 class AsyncGenerator:
     """
@@ -44,12 +52,47 @@ class AsyncGenerator:
                 # Delivery must never block: this single task serves every job, so waiting on one stalled
                 # consumer (e.g. a disconnected client that stopped draining its queue) would wedge the whole
                 # generator (issue #227).
+                _ag_t = _ag_time.perf_counter()
                 results = self.generator.iterate()
                 self.deliver_results(results)
+                _ag_dur = _ag_time.perf_counter() - _ag_t
+
+                # Refusal-storm back-off: when the pass admitted nothing because
+                # every VRAM candidate was refused and nothing is active, the next pass has no
+                # forward and no warmup to run — do not burn a full bookkeeping pass (mem_get_info
+                # per candidate, fairness holds, governor) every ~1 ms through the storm. Wait on
+                # the condition instead: enqueue()/close() notify it immediately, and the 0.25 s
+                # cap re-checks admission when memory frees with no new arrival (same pattern as
+                # the idle disk-flush step above). Admitted paths never enter here: any pass with
+                # an active job produced work (equivalence test, policy).
+                if not results and self.generator.refused_only_idle():
+                    async with self.condition:
+                        if self.jobs:
+                            try:
+                                await asyncio.wait_for(self.condition.wait(), timeout = 0.25)
+                            except asyncio.TimeoutError:
+                                pass
 
                 # Yield back to the event loop so result consumers and cancellation requests can run between
                 # generator iterations, even if the synchronous generator immediately has more work available.
-                await asyncio.sleep(0)
+                # NOTE: sleep(0) re-appends this task to the ready queue. While any
+                # job has work, the loop never blocks in the selector with a positive timeout, so a NEW
+                # incoming HTTP request starves behind one engine round per await (a 2048-row prefill chunk
+                # ~= 0.9 s): a short request arriving mid-prefill waited ~4 s just to reach its handler.
+                # A 1 ms sleep forces a real selector pass every round; new requests are admitted between
+                # chunks. Cost: <=1 ms per round, invisible against ~30 ms decode rounds, 0.1% of a chunk.
+                # EXL3_SCHED_DEC_FILE: optional per-round override of the decay value, read
+                # fresh every round so an A/B harness can flip arms WITHOUT rebooting (kills the
+                # load-plateau confound, GRE21f). Unset (production default) => zero syscalls, byte-
+                # equivalent behavior to the env-only knob. Malformed/missing file => env value.
+                _ag_eff = _AG_DEC
+                if _AG_FILE:
+                    try:
+                        with open(_AG_FILE) as _ag_fh:
+                            _ag_eff = float(_ag_fh.read().strip() or _AG_DEC)
+                    except (OSError, ValueError):
+                        pass
+                await asyncio.sleep(_ag_eff if _ag_dur < _AG_TH else 0.001)
 
         except asyncio.CancelledError:
             # Silently return on cancel
@@ -64,6 +107,20 @@ class AsyncGenerator:
             disk = getattr(self.generator, "disk_page_cache", None)
             if disk is not None:
                 disk.abort()
+            # Return what the jobs still held by the sync generator own. A contained failure is released by
+            # Generator.reap_failed_job; a failure that escapes iterate() ends the iteration task here, and
+            # nothing else ever visits those jobs: their VRAM pages and recurrent state slots stay referenced,
+            # and cancel() can no longer reach them, because it refuses to poke a generator that latched (see
+            # cancel below). Each release is best-effort: the generator's state is suspect after the error, and
+            # raising from here would replace the error the consumers are about to receive.
+            for stranded in list(getattr(self.generator, "pending_jobs", [])) + \
+                            list(getattr(self.generator, "active_jobs", [])):
+                try:
+                    self.generator.cancel(stranded)
+                except Exception:
+                    logger.warning(
+                        "Generator error: releasing %s failed; its pages or recurrent state may be stranded",
+                        stranded, exc_info = True)
             for async_job in self.jobs.values():
                 async_job.put_result(e)
             self.jobs.clear()

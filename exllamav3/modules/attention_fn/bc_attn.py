@@ -61,6 +61,7 @@ def _trace_build(m, result, kind):
 MAX_BSZ = 8
 MAX_QLEN = 16
 MAX_R = MAX_BSZ * MAX_QLEN
+_CONV_MAX_K = 16    # taps of the conv update kernel (CONV1D_MAX_K)
 
 def decode_slot_ok(bsz: int, q_len: int) -> bool:
     """Slots of BC_Attention and BC_GatedDeltaNetSplit: batches past MAX_BSZ at shorter queries, with the row
@@ -731,6 +732,12 @@ class BCAttn:
         clip_positions: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
         bsz, q_len, _ = x.shape
+
+        # An outer CUDA-graph capture (generator forward-graph) cannot contain this module's
+        # own graph launch/reconfigure; decline to the eager path, whose kernels the outer
+        # capture records as plain nodes.
+        if torch.cuda.is_current_stream_capturing():
+            return None
 
         # QSA regime: dense below the sparse threshold (top-k cannot exclude anything there, so
         # dense attention is exact), gathered sparse above it. Sparse slots are decode-only;

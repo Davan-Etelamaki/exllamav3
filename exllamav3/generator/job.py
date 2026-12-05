@@ -10,12 +10,26 @@ from .filter import Filter
 import random
 import time
 from ..ext import exllamav3_ext as ext
+from . import depth_telemetry as _dt
 from .loop_detect import LoopDetector
 from .sampler import Sampler, DefaultSampler
 from ..util.tensor import SeqTensor
 from ..tokenizer import MMEmbedding
 from functools import lru_cache, partial
 from ..util import profile_opt
+
+
+# The logits head pads the vocabulary out to a hardware-friendly width; columns
+# past the tokenizer's actual vocab can never be sampled and kernels leave dirty NaN/Inf there.
+# Launder those to -inf (never picked by argmax/top_k) so a padded-tail fault doesn't kill a
+# request whose real-vocab logits are healthy. Pure + module-level so the fence drives it directly.
+def clamp_nonfinite_padded_tail(logits, vocab_real: int):
+    if not 0 < vocab_real < logits.shape[-1]:
+        return logits
+    tail = logits[..., vocab_real:]
+    if bool(torch.isfinite(tail).all()):
+        return logits
+    return torch.cat((logits[..., :vocab_real], torch.where(torch.isfinite(tail), tail, torch.full_like(tail, float("-inf")))), dim = -1)
 
 
 class NonFiniteLogits(RuntimeError):
@@ -170,6 +184,7 @@ class Job:
 
         self.max_skips = max_skips
         self.skips = 0
+        self.admission_skips = 0  # consecutive VRAM-admission refusals; see Generator.iterate_start_jobs
         self.all_unique_hashes = None
 
         # Default sampler settings
@@ -277,6 +292,7 @@ class Job:
         self.time_generate = rq_state.get("time_generate", 0.0)
         self.accepted_draft_tokens = rq_state.get("accepted_draft_tokens", 0)
         self.rejected_draft_tokens = rq_state.get("rejected_draft_tokens", 0)
+        self._depth_rec = _dt.new_rec(rq_state)
         self.rq_prompt_tokens = rq_state.get("prompt_tokens")
         self.rq_cached = rq_state.get("cached")
         self.draft_stats = []
@@ -755,13 +771,20 @@ class Job:
         # token only, which costs one sync per job
         if self.new_tokens < 1:
             if not bool(torch.isfinite(logits).all()):
+                # Padded tail columns past the tokenizer's actual vocabulary are
+                # never sampleable and can carry dirty kernel state; launder them to -inf before
+                # deciding the fault is real. Non-finite logits inside the real vocab still raise
+                vocab_real = int(getattr(self.generator.tokenizer, "actual_vocab_size", 0) or 0)
+                logits = clamp_nonfinite_padded_tail(logits, vocab_real)
                 n_bad = int((~torch.isfinite(logits)).sum())
-                raise NonFiniteLogits(
-                    f"Job {self.identifier!r} (serial {self.serial_number}) produced {n_bad} non-finite "
-                    f"logits at step {self.new_tokens} (tensor {tuple(logits.shape)} on {logits.device}). "
-                    f"This is a kernel bug, not bad sampling settings. A/B the fused decode paths to "
-                    f"bisect: EXL3_BC_MLA=0, EXL3_BC_GDN=0, EXL3_BC_ATTN=0, EXL3_BC_DSA=0, EXL3_GRAPHS=0."
-                )
+                if n_bad:
+                    raise NonFiniteLogits(
+                        f"Job {self.identifier!r} (serial {self.serial_number}) produced {n_bad} non-finite "
+                        f"logits at step {self.new_tokens} (tensor {tuple(logits.shape)} on {logits.device}), "
+                        f"inside the real vocabulary (padded tail already masked to -inf). "
+                        f"This is a kernel bug, not bad sampling settings. A/B the fused decode paths to "
+                        f"bisect: EXL3_BC_MLA=0, EXL3_BC_GDN=0, EXL3_BC_ATTN=0, EXL3_BC_DSA=0, EXL3_GRAPHS=0."
+                    )
 
         # A pending forced token (constrain_output_now) replaces the sampler's choice; everything
         # downstream treats it as a regular sample. Token healing (new_tokens == -1) resolves first
@@ -963,6 +986,8 @@ class Job:
                         "accepted_draft_tokens": self.accepted_draft_tokens,
                         "rejected_draft_tokens": self.rejected_draft_tokens
                     })
+                    if self._depth_rec is not None:
+                        r["draft_depth"] = _dt.export(self._depth_rec)
                 if eos_reason == "stop_string":
                     self.held_text = rem_held_text
                 rh = {}
@@ -1098,6 +1123,12 @@ class Job:
                     if stashed is not None:
                         replay_from = stashed["position"]
                         self.recurrent_state = self.generator.recurrent_state_from_stashed(stashed, replay_from)
+                        if self.recurrent_state is None:
+                            # The stash was stale (dropped as a cache miss, see
+                            # recurrent_state_from_stashed): no position is trustworthy,
+                            # so replay the whole sequence with a fresh state.
+                            replay_from = 0
+                            self.recurrent_state = self.generator.new_recurrent_state()
                         # The rolling checkpoint isn't in the cache yet, so it doesn't count as the last one there
                         # (which is below it), or it would be dropped instead of committed when the job ends
                         if stashed is not self.rolling_stash:
@@ -1257,6 +1288,7 @@ class Job:
             "rq_new_tokens": self.rq_new_tokens + self.new_tokens,
             "accepted_draft_tokens": self.accepted_draft_tokens,
             "rejected_draft_tokens": self.rejected_draft_tokens,
+            "draft_depth": _dt.export(self._depth_rec),
             "prompt_tokens": self.rq_prompt_tokens or len(seq.input_ids),
             "cached": self.rq_cached if self.rq_cached is not None else (
                 self.cached_pages, self.cached_pages * PAGE_SIZE + self.cached_tokens),
@@ -1803,7 +1835,13 @@ class Job:
                         stashed_recurrent_state,
                         position = cached_pages * PAGE_SIZE,
                     )
-                    self.last_recurrent_checkpoint_pos = self.recurrent_state.position
+                    if self.recurrent_state is None:
+                        # A stale recurrent checkpoint is a cache miss, not an aborted
+                        # request: the cached K/V pages stay valid and the fresh state
+                        # trails them, so prefill replays the recurrent gap before decode.
+                        self.recurrent_state = self.generator.new_recurrent_state()
+                    else:
+                        self.last_recurrent_checkpoint_pos = self.recurrent_state.position
 
             # Metrics
             self.cached_pages += cached_pages
@@ -1916,11 +1954,28 @@ class Job:
             self.last_recurrent_checkpoint_pos != seq.kv_position:
             assert seq.kv_position % PAGE_SIZE == 0
 
-            self.last_recurrent_checkpoint_pos = seq.kv_position
+            state = self.recurrent_state
+            if state is not None and not state.settled_at(seq.kv_position):
+                # The state runs ahead of the committed K/V position while a draft window is unsettled, and
+                # a checkpoint is keyed by the page that ends at THIS boundary. Filing an ahead-of-boundary
+                # state records a position no resume can derive: Sequence.allocate_pages restores at
+                # cached_pages * PAGE_SIZE, and GDNState.unstash asserts the two agree, so the request dies
+                # with a bare AssertionError. The next boundary stashes instead. commit_recurrent_checkpoint
+                # demands the same thing (state.settled_at) before it files the ending state.
+                return
+
             last_page = (seq.kv_position - 1) // PAGE_SIZE
 
             page = seq.allocated_pages[last_page]
-            assert page.kv_position == PAGE_SIZE
+            if page.kv_position != PAGE_SIZE:
+                # is_checkpoint_boundary tests only seq.kv_position % PAGE_SIZE, so a position that is
+                # page-aligned but backed by fewer committed tokens reaches here: a draft ahead of the
+                # committed token, or a tier restore that left the page partial. A checkpoint must anchor
+                # to committed data, so this boundary is skipped and the next one stashes. Asserting here
+                # killed the generator, after which tabbyAPI spent the disk tier for the whole session.
+                return
+
+            self.last_recurrent_checkpoint_pos = seq.kv_position
             cache.put(page.phash, self.recurrent_state, owner = self)
 
             # Prevent setting the same checkpoint twice in a row if prefill ends on the first page of a chunk
@@ -1959,12 +2014,36 @@ class Job:
             return
         self.drop_rolling_checkpoint()
         if self.last_recurrent_checkpoint_pos != pos:
-            self.pipeline_flush()
-            self.rolling_stash = self.recurrent_state.stash()
+            pipeline = self.generator.pipeline if self.generator is not None else None
+            if pipeline is not None:
+                # Ride the prefill pipeline's existing deferral (the same PrefillPipeline.stash
+                # RecurrentCache._insert uses while the pipeline is busy): each device's copy step
+                # runs on that stage's worker behind the chunks already in flight and drains at the
+                # pre-decode flush in Generator.iterate. Flushing first and stashing inline — the
+                # old shape — serialized multi-MiB per-layer host copies on the serving thread at
+                # the prefill→decode boundary, and its premature drain also pushed later jobs'
+                # checkpoint stashes onto _insert's synchronous branch. Recycle/adopt/restore
+                # paths settle the deferred stash before it is read or returned to the pool.
+                self.rolling_stash = pipeline.stash(self.recurrent_state, self)
+                # The pipeline records position at issue, before the chunks ahead of this item
+                # advance the state; pin the boundary this checkpoint stands for, which is what
+                # the flush-then-stash path recorded (the state is settled at pos here by the
+                # stash-boundary contract, and a draft-only pair's own stage overwrites this
+                # with its post-chunk position, as before).
+                self.rolling_stash["position"] = pos
+            else:
+                self.pipeline_flush()
+                self.rolling_stash = self.recurrent_state.stash()
 
 
     def drop_rolling_checkpoint(self):
         if self.rolling_stash is not None:
+            # A rolling stash made while the pipeline existed may still be filling on a worker;
+            # RecurrentCache.recycle settles it before handing the buffers to the pool. Drop the
+            # pipeline's failure record for it so an aborted stash leaves nothing behind.
+            pipeline = self.generator.pipeline if self.generator is not None else None
+            if pipeline is not None:
+                pipeline.failed_stashes.discard(id(self.rolling_stash))
             self.generator.recurrent_cache.recycle(self.rolling_stash)
             self.rolling_stash = None
 
@@ -2009,7 +2088,15 @@ class Job:
 
         rolling, self.rolling_stash = self.rolling_stash, None
         if rolling is not None:
-            key = self.page_anchor(rolling["position"]) if past_last(rolling["position"]) else None
+            # The flush above has settled a deferred rolling stash; one whose pipeline item was
+            # aborted (its job or another failed along the way) holds partial buffers and must
+            # go back to the pool, not be filed as a checkpoint.
+            pipeline = self.generator.pipeline
+            failed = pipeline is not None and id(rolling) in pipeline.failed_stashes
+            if failed:
+                pipeline.failed_stashes.discard(id(rolling))
+            key = None if failed else \
+                (self.page_anchor(rolling["position"]) if past_last(rolling["position"]) else None)
             if key is not None:
                 cache.adopt(key, rolling)
             else:
@@ -2022,6 +2109,7 @@ class Job:
         position in the recurrent cache, or None if no eligible stash remains.
         """
         if self.rolling_stash is not None and self.rolling_stash["position"] <= target_pos:
+            self.pipeline_flush()  # the restore reads its buffers; drain a still-filling deferred stash
             return self.rolling_stash
         seq = self.sequences[0]
         rc = self.generator.recurrent_cache

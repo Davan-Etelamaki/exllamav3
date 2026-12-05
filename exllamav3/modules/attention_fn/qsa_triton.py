@@ -38,7 +38,8 @@ import triton.language as tl
 from ...util.backend import ROCM
 from ...util.tensor import g_tensor_cache
 from .smem import pick_config, shared_bytes, halving_ladder, NoFittingConfig
-from .triton_paged import combine_subtiles, _qc_load_kt, _qc_load_v, _rot_h32, _get_h32, _get_dummy_f32
+from .triton_paged import (combine_subtiles, _qc_load_kt, _qc_load_v, _rot_h32, _get_h32,
+                           _get_dummy_f32, _nvfp4_load_kt, _nvfp4_load_v)
 
 # Exact union-grouped QSA sparse prefill: groups G consecutive query rows so shared selected
 # blocks are loaded once from K/V cache into SRAM and masked per (query, block). 0 disables.
@@ -198,6 +199,8 @@ def _qsa_sparse_split_kernel(
     PAGED: tl.constexpr = 1,
     QCK: tl.constexpr = 0,   # packed quantized K pages (bits), 0 = fp16
     QCV: tl.constexpr = 0,   # packed quantized V pages (bits), 0 = fp16
+    KFMT: tl.constexpr = 0,  # QCK == 0 storage: 1 = fp8 E4M3 plane (cast), 2 = NVFP4 packed nibbles
+    VFMT: tl.constexpr = 0,  # QCV == 0 storage: 1 = fp8 E4M3 plane (cast), 2 = NVFP4 packed nibbles
     FINAL: tl.constexpr = False, # single-split direct fp16 write to partial_o (skips combine)
 ):
     """Gathered GQA flash-decoding phase 1 over an index list, q_len == 1: one program per
@@ -265,11 +268,17 @@ def _qsa_sparse_split_kernel(
             else:
                 tok = idx_c.to(tl.int64)
 
-            if QCK > 0:
+            if KFMT == 2:
+                # NVFP4 pages: nibble decode + per-16 E4M3 scales, raw domain (no H32)
+                k_tile = _nvfp4_load_kt(k_cache, k_scales, tok, valid_n, kv_head,
+                                        BLOCK_N, n_kv_heads, head_dim, head_dim)
+            elif QCK > 0:
                 k_tile = _qc_load_kt(k_cache, k_scales, tok, kv_head, offs_d, valid_n, QCK, n_kv_heads, head_dim, head_dim)
             else:
                 k_ptrs = k_cache + ((tok[:, None] * n_kv_heads + kv_head) * head_dim + offs_d[None, :])
                 k_tile = tl.trans(tl.load(k_ptrs, mask = valid_n[:, None], other = 0.0))
+                if KFMT == 1:
+                    k_tile = k_tile.to(tl.float16)
             scores = tl.dot(q_tile, k_tile) * qk_scale_log2e
 
             valid = valid_row[:, None] & valid_n[None, :]
@@ -281,12 +290,18 @@ def _qsa_sparse_split_kernel(
             alpha = tl.where(m == -float("inf"), 0.0, tl.exp2(m - m_exp))
             l = l * alpha + tl.sum(p, axis = 1)
 
-            if QCV > 0:
+            if VFMT == 2:
+                # NVFP4 pages: nibble decode + per-16 E4M3 scales, unrotated (combine does not rotate)
+                v_tile = _nvfp4_load_v(v_cache, v_scales, tok, valid_n, kv_head,
+                                       BLOCK_N, n_kv_heads, head_dim, head_dim)
+            elif QCV > 0:
                 # Rotated-domain values: partials stay rotated when FINAL=False
                 v_tile = _qc_load_v(v_cache, v_scales, tok, kv_head, offs_d, valid_n, QCV, n_kv_heads, head_dim, head_dim)
             else:
                 v_ptrs = v_cache + ((tok[:, None] * n_kv_heads + kv_head) * head_dim + offs_d[None, :])
                 v_tile = tl.load(v_ptrs, mask = valid_n[:, None], other = 0.0)
+                if VFMT == 1:
+                    v_tile = v_tile.to(tl.float16)
             acc *= alpha[:, None]
             acc = tl.dot(p.to(v_tile.dtype), v_tile, acc)
             m = m_new
@@ -326,6 +341,9 @@ def qsa_sparse_attend_rows(
     qc: tuple | None = None,       # (k_scales, v_scales, k_bits, v_bits): k / v are the packed
                                    # int32 pages (CacheLayer_quant), dequantized online
     n_kv_heads: int | None = None, # required with qc (the packed rows carry no head axis)
+    kv_format: str = "fp16",       # "fp16" | "fp8" | "nvfp4" page storage (ignored with qc)
+    k_scales: torch.Tensor | None = None,   # NVFP4 per-16 E4M3 scales (kv_format = "nvfp4")
+    v_scales: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Eager gathered GQA attention, one index list per query row: the sparse prefill /
     eager-fallback form of the BC sparse decode kernels. block_table = None runs the flat
@@ -334,12 +352,32 @@ def qsa_sparse_attend_rows(
     rows (decode fallback) still fill the device. Returns (R, n_q_heads, head_dim) fp16."""
     from .triton_paged import _paged_attn_decode_combine_kernel
     R, H, hd = q.shape
+    kfmt = vfmt = 0
     if qc is not None:
         k_scales, v_scales, k_bits, v_bits = qc
         assert n_kv_heads is not None and block_table is not None, \
             "qsa_sparse_attend_rows: packed K/V requires n_kv_heads and a block table"
         kvh = n_kv_heads
         h32 = _get_h32(q.device)
+    elif kv_format == "nvfp4":
+        assert k_scales is not None and v_scales is not None and block_table is not None, \
+            "qsa_sparse_attend_rows: nvfp4 K/V requires k_scales/v_scales and a block table"
+        kfmt = vfmt = 2
+        k_bits = v_bits = 0
+        kvh = k.shape[1] if n_kv_heads is None else n_kv_heads
+        assert k.shape[1] == kvh and v.shape[1] == kvh, \
+            "qsa_sparse_attend_rows: nvfp4 K/V rows must carry the kv-head axis"
+        h32 = q
+    elif kv_format == "fp8":
+        assert block_table is not None, \
+            "qsa_sparse_attend_rows: fp8 K/V requires a block table"
+        kfmt = vfmt = 1
+        k_bits = v_bits = 0
+        k_scales = v_scales = q
+        kvh = k.shape[1] if n_kv_heads is None else n_kv_heads
+        assert k.shape[1] == kvh and v.shape[1] == kvh, \
+            "qsa_sparse_attend_rows: fp8 K/V rows must carry the kv-head axis"
+        h32 = q
     else:
         k_scales, v_scales, k_bits, v_bits = q, q, 0, 0
         kvh = k.shape[1]
@@ -367,7 +405,7 @@ def qsa_sparse_attend_rows(
     # layer's device need not be current
     with torch.cuda.device(dev):
         ladder = [(bn, ns) for ns in (2, 1) for bn in halving_ladder(BLOCK_N)]
-        pick_key = (H, kvh, hd, K_pad, paged, k_bits, v_bits, final, BLOCK_H, ladder[0])
+        pick_key = (H, kvh, hd, K_pad, paged, k_bits, v_bits, kfmt, vfmt, final, BLOCK_H, ladder[0])
         dummy_f = _get_dummy_f32(dev)
         block_n, num_stages = pick_config(
             dev, "qsa_sparse_split", pick_key, ladder,
@@ -378,7 +416,7 @@ def qsa_sparse_attend_rows(
                 n_q_heads = H, n_kv_heads = kvh, page_size = ps,
                 head_dim = hd, K_pad = K_pad, scale = float(sm_scale),
                 BLOCK_H = BLOCK_H, BLOCK_N = cfg[0], PAGED = 1 if paged else 0,
-                QCK = k_bits, QCV = v_bits, FINAL = final,
+                QCK = k_bits, QCV = v_bits, KFMT = kfmt, VFMT = vfmt, FINAL = final,
                 num_warps = 4, num_stages = cfg[1],
             ),
         )
@@ -392,7 +430,7 @@ def qsa_sparse_attend_rows(
                 n_q_heads = H, n_kv_heads = kvh, page_size = ps,
                 head_dim = hd, K_pad = K_pad, scale = float(sm_scale),
                 BLOCK_H = BLOCK_H, BLOCK_N = block_n, PAGED = 1 if paged else 0,
-                QCK = k_bits, QCV = v_bits, FINAL = True,
+                QCK = k_bits, QCV = v_bits, KFMT = kfmt, VFMT = vfmt, FINAL = True,
                 num_warps = 4, num_stages = num_stages,
             )
         else:
@@ -405,7 +443,7 @@ def qsa_sparse_attend_rows(
                 n_q_heads = H, n_kv_heads = kvh, page_size = ps,
                 head_dim = hd, K_pad = K_pad, scale = float(sm_scale),
                 BLOCK_H = BLOCK_H, BLOCK_N = block_n, PAGED = 1 if paged else 0,
-                QCK = k_bits, QCV = v_bits, FINAL = False,
+                QCK = k_bits, QCV = v_bits, KFMT = kfmt, VFMT = vfmt, FINAL = False,
                 num_warps = 4, num_stages = num_stages,
             )
             rows_sub, d_sub = combine_subtiles(BLOCK_H, hd)

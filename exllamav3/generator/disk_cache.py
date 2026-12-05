@@ -1,5 +1,6 @@
 from __future__ import annotations
 import atexit
+import ctypes
 import errno
 import hashlib
 import heapq
@@ -28,9 +29,80 @@ from .cpu_cache import _align
 
 logger = logging.getLogger(__name__)
 
+
+def _is_capture_conflict(e: BaseException) -> bool:
+    """True when a CUDA call failed because another thread is mid stream-capture.
+
+    While a capture is in progress, cudaEventSynchronize is not permitted and the driver answers
+    900 (CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED). The tier is healthy when that happens: the wait
+    simply landed inside someone else's graph capture."""
+    msg = str(e)
+    return "stream is capturing" in msg or "CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED" in msg
+
 PAGE_MAGIC = b"EXL3KVP1"
 STATE_MAGIC = b"EXL3RCS1"
 _HEADER = struct.Struct("<II")       # (header json length, payload-descriptor length)
+
+# The segment store (the "skip the DRAM tier" layout): page images are appended to large segment files
+# instead of one small file per page, and segment IO goes through O_DIRECT with aligned bounce buffers, so a
+# cold restore streams from the device without detouring through the page cache — nothing large is left in
+# RAM to evict under memory pressure, and per-page open/close and metadata churn disappears. States and
+# tensor-parallel pages keep the per-page-file layout (the ranks write their shards into the page file);
+# when the segment store is off or unsupported the page path keeps the per-page-file layout too.
+SEG_MAGIC = b"EXL3KVS1"
+_SEG_CAP = 256 * 1024 * 1024          # segment capacity, bytes
+_ODIO = 4096                          # alignment of O_DIRECT offsets, lengths and buffers
+_FADV_DONTNEED = getattr(os, "POSIX_FADV_DONTNEED", None)
+
+
+def _round_odio(n: int) -> int:
+    return (n + _ODIO - 1) // _ODIO * _ODIO
+
+
+def _odirect_supported() -> bool:
+    return hasattr(os, "O_DIRECT") and hasattr(os, "preadv") and hasattr(os, "pwritev")
+
+
+_DROPPED_STATES_CAP = 4096    # bound of the write-suppression map (see write_state): recent drops only
+
+
+class _AlignedBuf:
+    """A reusable buffer whose start address is _ODIO-aligned, for O_DIRECT transfers"""
+
+    __slots__ = ("size", "_ba", "_c", "_off", "view", "addr")
+
+    def __init__(self, nbytes: int):
+        self.size = _round_odio(max(nbytes, _ODIO))
+        self._ba = bytearray(self.size + _ODIO)
+        self._c = (ctypes.c_char * len(self._ba)).from_buffer(self._ba)
+        self._off = (-ctypes.addressof(self._c)) % _ODIO
+        self.view = memoryview(self._ba)[self._off:self._off + self.size]
+        self.addr = ctypes.addressof(self._c) + self._off
+
+
+_tls = threading.local()
+
+
+def _tls_buf(name: str, nbytes: int) -> _AlignedBuf:
+    buf = getattr(_tls, name, None)
+    if buf is None or buf.size < _round_odio(nbytes):
+        buf = _AlignedBuf(nbytes)
+        setattr(_tls, name, buf)
+    return buf
+
+
+def _fadvise_dontneed(fd: int, off: int, length: int):
+    """Best-effort page-cache drop for buffered reads (the legacy per-page-file path)"""
+    if _FADV_DONTNEED is None:
+        return
+    try:
+        os.posix_fadvise(fd, off, length, _FADV_DONTNEED)
+    except OSError:
+        pass
+
+
+def _ct_array(buf) -> ctypes.Array:
+    return (ctypes.c_char * len(buf)).from_buffer(buf)
 
 # Several processes can use the same root. A process does not remove a file that it does not know (a temporary
 # file, a rank marker) if the file changed in the last _STRAY_AGE seconds: the file can belong to a write of
@@ -41,8 +113,44 @@ _TOUCH_INTERVAL = 60
 
 # Bump when a change to the code alters the bytes of a page image or a checkpoint (a kernel or module computing
 # K/V differently, a new checkpoint layout). Part of the fingerprint, so existing caches are left alone until
-# then; the version string and the model/cache identity cover the rest
-DISK_CACHE_FORMAT_VERSION = 2
+# then; the version string and the model/cache identity cover the rest.
+# Held at 2 deliberately. The tuple-layer-key fix does NOT change page or checkpoint bytes: rung-4's fused K/V
+# conv prepare and the per-tile attention reordering are both proven bit-identical, and a pre-encoding state
+# blob is detected at read by _is_legacy_layer_key and dropped as a clean miss. A bump here rotates the store
+# directory identity, which was the whole cost of the build-tag incident, so it would strand the live tier
+# (measured: segments 2.4 GB still valid) and re-write about the same again, against the drive-wear
+# limit. Invalidating a key shape at the reader keeps those pages warm.
+# v3: the v1.7.0 upstream rebase changed K/V numerics (default-ON int8 prefill igemm path,
+# fused Hadamard/activation norms, deferred residual fold — turboderp ed6cade9/ba401909)
+# without a bump; pages and recurrent checkpoints written by the pre-rebase engine were
+# being restored as authoritative by it. Contract (line 152-155): any code change that
+# alters K/V numerics MUST bump this. The old v2 store is left untouched on disk.
+DISK_CACHE_FORMAT_VERSION = 3
+
+
+def _encode_layer_key(key):
+    """JSON-safe key: tuple layer keys become tagged lists so they survive json.dumps and come back as data."""
+    if isinstance(key, str):
+        return key
+    if isinstance(key, tuple):
+        return json.dumps(["tuple", list(key)])
+    return json.dumps(["scalar", key])
+
+
+def _decode_layer_key(key):
+    """Inverse of _encode_layer_key; anything it did not write is returned unchanged."""
+    if not isinstance(key, str) or not key.startswith("["):
+        return key
+    try:
+        tag, val = json.loads(key)
+    except Exception:
+        return key
+    return tuple(val) if tag == "tuple" else val
+
+
+def _is_legacy_layer_key(key):
+    """True for a stringified tuple layer key written by the pre-encoding state tier, e.g. '(6, 0)'."""
+    return isinstance(key, str) and key.startswith("(") and key.endswith(")") and ", " in key
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -88,7 +196,15 @@ def cache_fingerprint(caches: list, canonical: list[dict], image_size: int) -> t
     """(fingerprint, its inputs in clear) for page images in the canonical layout `canonical` (one entry per
     cache tensor: rows, row bytes, dtype, image offset), which does not depend on a tensor-parallel split"""
     parts = {
-        "exllamav3": __version__,
+        # The public release, not the local build tag: the tag is the wheel's git sha, so folding it in
+        # orphans the whole persistent tier on every rebuild. Measured: four wheels
+        # in one day => four fingerprint directories (560ab3f36460a993 4.87 GB, 101315e9d7990c07 1.51 GB,
+        # 98d8282055331c63 56.7 MB, the active 1f3fe6018694d0a9 empty), their manifests identical except
+        # this one field, so a cold-boot lookup could never consult a page and promotions/restores/
+        # gated_restores were pinned at zero for the whole day. Page-byte changes still rotate the key
+        # through DISK_CACHE_FORMAT_VERSION (its documented duty, line 114-116), and a different release
+        # still rotates it; the writing build is recorded beside the key below for diagnosis.
+        "exllamav3": __version__.split("+")[0],
         "format": DISK_CACHE_FORMAT_VERSION,
         "page_size": PAGE_SIZE,
         "image_size": image_size,
@@ -111,7 +227,71 @@ def cache_fingerprint(caches: list, canonical: list[dict], image_size: int) -> t
         }
         parts["caches"].append(c)
     text = json.dumps(parts, sort_keys = True)
-    return hashlib.blake2b(text.encode(), digest_size = 16).hexdigest(), parts
+    digest = hashlib.blake2b(text.encode(), digest_size = 16).hexdigest()
+    # Recorded beside the key, never inside it: a stale page under an unchanged key is diagnosable
+    # from the manifest without the key rotating on every build.
+    parts["build"] = __version__
+    return digest, parts
+
+
+# Engine build identity for the disk tier. The cache fingerprint identifies the
+# cache SHAPE but not the code that writes it; a new engine reading recurrent/state pages written
+# by an older build under the same key assumes layouts that may have shifted (KeyError during
+# restore at position ~8192, 2026-12-02 incident). Hash the CONTENT of the format-writing modules
+# (not their mtimes): a rebuild or a doc-only commit that leaves these bytes unchanged keeps the
+# same identity, so the disk tier is not needlessly rotated; only a real format-code change rotates.
+def engine_build_identity() -> str:
+    h = hashlib.blake2b(digest_size = 8)
+    h.update(str(__version__).encode())
+    pkg = os.path.dirname(os.path.abspath(__file__))
+    for fn in ("disk_cache.py", "pagetable.py", "job.py", "generator.py"):
+        try:
+            with open(os.path.join(pkg, fn), "rb") as f:
+                h.update(fn.encode())
+                h.update(hashlib.blake2b(f.read(), digest_size = 16).digest())
+        except OSError:
+            h.update(fn.encode())
+    return h.hexdigest()
+
+
+def enforce_engine_identity(dirpath: str, identity: str) -> bool:
+    """Stamp dirpath with the engine build identity, rotating the subtree out if a different
+    build (or the pre-guard layout) wrote it. Returns True if a rotation happened. A rotation
+    failure degrades to the previous behaviour (foreign cache kept) rather than refusing to boot."""
+    stamp = os.path.join(dirpath, ".engine_id")
+    try:
+        with open(stamp) as f:
+            prev = f.read().strip()
+    except FileNotFoundError:
+        prev = "" if os.path.isdir(dirpath) else None  # unstamped but populated: unattributed state
+    if prev is not None and prev != identity:
+        stale = f"{dirpath}.stale-{int(time.time())}"
+        try:
+            os.rename(dirpath, stale)
+            # Delete the renamed subtree OFF the boot thread: a multi-GB rmtree must not block
+            # engine start. The rename already moved it out of the way, so the new dir is usable
+            # immediately; the daemon thread reclaims space in the background.
+            threading.Thread(target = shutil.rmtree, args = (stale,),
+                             kwargs = {"ignore_errors": True}, daemon = True).start()
+            logger.warning(f"Disk cache tier: engine identity changed ({(prev or 'unstamped')[:8]} -> {identity[:8]}), rotated {os.path.basename(dirpath)}")
+            dirpath_created = False
+        except OSError as e:
+            logger.warning(f"Disk cache tier: engine identity mismatch but rotation of {dirpath} failed ({e}); keeping foreign cache as before")
+            dirpath_created = os.path.isdir(dirpath)
+            return False
+    else:
+        dirpath_created = os.path.isdir(dirpath)
+    if not dirpath_created:
+        os.makedirs(dirpath, exist_ok = True)
+    try:
+        with open(stamp, "w") as f:
+            f.write(identity)
+    except OSError as e:
+        # Don't swallow silently: an unstamped dir that later gets populated would be treated as
+        # unattributed and rotated on the next boot. Surface it so the repeated wipe is diagnosable.
+        logger.warning(f"Disk cache tier: could not write engine identity stamp {stamp} ({e}); "
+                       f"next boot may rotate this tier again")
+    return True if prev is not None and prev != identity else False
 
 
 def _raw(t: torch.Tensor) -> memoryview:
@@ -152,8 +332,11 @@ class DiskPageCache:
     previous hash and token ids, stable across processes), so a context that was generated in one process can
     be resumed in the next.
 
-    Layout: <root>/<fingerprint>/manifest.json, index.sqlite, pages/<hh>/<phash>.kv, states/<phash>.rs. Each
-    file is self-describing (its header carries the hash, the parent hash, the tokens and the fingerprint), so
+    Layout: <root>/<fingerprint>/manifest.json, index.sqlite, pages/<hh>/<phash>.kv, states/<phash>.rs. Where
+    O_DIRECT is available the page images go to append-only segment files under segments/ instead; a dropped
+    record is freed in place by blanking its magic (the layout does not change) and the index carries each
+    record's location, so adopted pages and reclaiming siblings find records without a scan.
+    Each file is self-describing (its header carries the hash, the parent hash, the tokens and the fingerprint), so
     the SQLite index is a rebuildable cache of the metadata and the directory is reconciled against it at open.
     The fingerprint covers the model weights (safetensors headers and samples), the cache configuration (layer
     types, bit widths, the slot segment table), the checkpoint layout, the page size and the format version, so
@@ -224,6 +407,7 @@ class DiskPageCache:
         fingerprint: str | None = None,
         min_state_distance: int = 4096,
         min_free: int | None = None,
+        segments: bool = True,
     ):
         """
         :param root_dir:
@@ -245,6 +429,10 @@ class DiskPageCache:
         :param min_state_distance:
             Minimum spacing, in tokens, between the recurrent checkpoints kept along any root-to-leaf chain of
             pages on disk; closer ones are pruned at idle (see prune_states). 0 keeps every checkpoint
+
+        :param segments:
+            Store page images in O_DIRECT segment files instead of one file per page (default). Ignored when
+            the platform lacks O_DIRECT or the caches are tensor-parallel
         """
         self.cpu_tier = cpu_tier
         self.root_dir = root_dir
@@ -310,6 +498,9 @@ class DiskPageCache:
         # Temporary files carry the process id, so two processes never write the same temporary file
         self._tmp_suffix = f".{os.getpid()}.tmp"
         self.dir = os.path.join(root_dir, self.fingerprint[:16])
+        # State pages are not portable across engine builds under the same
+        # shape key; rotate the subtree when the installed build differs from the writer's
+        enforce_engine_identity(self.dir, engine_build_identity())
         self.pages_dir = os.path.join(self.dir, "pages")
         self.states_dir = os.path.join(self.dir, "states")
         os.makedirs(self.pages_dir, exist_ok = True)
@@ -346,11 +537,32 @@ class DiskPageCache:
         # dropped if the checkpoint leaves RAM before that
         self.state_candidates: dict[bytes, dict] = {}
         self._ready_states = deque()
+        # Checkpoints the tier dropped (eviction, prune, rekey): phash -> their index row's position. An offer
+        # of the same anchor at the same position would rewrite a file byte-identical to the one just dropped
+        # (the stash regenerates deterministically for a chain prefix), so it is suppressed until something
+        # changes; see write_state. Bounded FIFO: only recent drops, since only the flush of a conversation
+        # that is still live re-offers a dropped checkpoint
+        self._dropped_states: dict[bytes, int] = {}
+        self._dropped_fifo = deque()
         self.min_state_distance = int(min_state_distance)
         self._deferred_release: dict[int, tuple] = {}     # id(stash) -> (stash, release fn)
         self._promotions = 0                              # reads in flight
         self.max_promotions = max(2, cpu_tier.max_slots // 4)
 
+        # Segment store: page images appended to _SEG_CAP-sized files, IO through O_DIRECT aligned bounce
+        # buffers. Allocation and appends happen on the writer thread only; readers open shared O_RDONLY
+        # direct fds on first touch. Maps sit beside the mirror under the same _lock
+        self.segments_on = bool(segments) and _odirect_supported() and not self.tp_groups
+        self.segments_dir = os.path.join(self.dir, "segments")
+        self.page_seg: dict[bytes, tuple] = {}         # phash -> (seg_id, record offset, header pad)
+        self.seg_members: dict[int, set] = {}          # seg_id -> live phashes
+        self.seg_next = 0                              # rotation cursor
+        self.seg_seen: set[int] = set()                # segment ids that exist or existed on disk
+        self._seg_wfd = None                           # writer's O_DIRECT append fd
+        self._seg_w_id = -1
+        self._seg_w_off = 0
+        self._seg_rfds: dict[int, int] = {}            # O_RDONLY direct fds, guarded by _lock
+        self._seg_complete: set[int] = set()           # segment ids fully walked at the last open
         self._order = deque()
         self._order_pops = 0
         self._order_rebuild = 64
@@ -369,7 +581,9 @@ class DiskPageCache:
             "page_writes": 0, "page_write_bytes": 0, "page_reads": 0, "page_read_bytes": 0,
             "page_read_failures": 0, "state_writes": 0, "state_reads": 0, "evictions": 0, "skipped_mm": 0,
             "write_errors": 0, "states_pruned": 0, "state_candidates_dropped": 0, "skipped_low_space": 0,
-            "pages_adopted": 0, "states_adopted": 0,
+            "pages_adopted": 0, "states_adopted": 0, "skipped_budget": 0, "state_rewrites_suppressed": 0,
+            "seg_rotations": 0, "seg_unlinked": 0, "skipped_no_segment": 0,
+            "legacy_states_skipped": 0,
         }
         # Read-only connection of the main thread for adopt(), opened on first use
         self._query_conn = None
@@ -387,6 +601,9 @@ class DiskPageCache:
         # when files are removed. Writes also stop while the free space is below min_free
         self.min_free = min_free
         self._space_pause_until = 0.0
+        # A CUDA-graph capture on another thread makes cudaEventSynchronize unsupported (error 900).
+        # That is a scheduling collision, so it pauses writes briefly instead of striking out
+        self._capture_pause_until = 0.0
         self._space_checked = 0.0
         self._space_ok = True
 
@@ -420,6 +637,14 @@ class DiskPageCache:
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("CREATE TABLE IF NOT EXISTS pages (phash BLOB PRIMARY KEY, prev_hash BLOB, size INTEGER, "
                      "last_access INTEGER)")
+        # The location of a segment record lives in the index (bookkeeping only, never part of the segment
+        # layout): adopt() and a reclaiming sibling find a page's record through these columns instead of
+        # scanning. An index written before the segment store gains them here
+        for col in ("seg", "seg_off", "seg_hdrp"):
+            try:
+                conn.execute(f"ALTER TABLE pages ADD COLUMN {col} INTEGER")
+            except sqlite3.OperationalError:
+                pass        # already there
         conn.execute("CREATE TABLE IF NOT EXISTS states (phash BLOB PRIMARY KEY, size INTEGER, last_access INTEGER, "
                      "position INTEGER)")
         return conn
@@ -451,6 +676,8 @@ class DiskPageCache:
                     conn.rollback()
                     self.pages.clear()
                     self.states.clear()
+                    self.page_seg.clear()
+                    self.seg_members.clear()
                     time.sleep(0.1 * (attempt + 1))
         finally:
             conn.close()
@@ -462,10 +689,23 @@ class DiskPageCache:
     def _reconcile(self, conn):
         # The reads complete before the first write, so the writes begin their own transaction and wait on the
         # busy handler like any other writer instead of failing on a stale read snapshot
-        page_rows = conn.execute("SELECT phash, prev_hash, size, last_access FROM pages").fetchall()
+        #
+        # The segment store is scanned before the rows are matched: a page row is a live entry when its
+        # segment record or its per-page file exists, and the scan is what knows the records
+        records = self._scan_segments() if self.segments_on else {}
+        page_rows = conn.execute("SELECT phash, prev_hash, size, last_access, seg, seg_off, seg_hdrp "
+                                 "FROM pages").fetchall()
         state_rows = conn.execute("SELECT phash, size, last_access, position FROM states").fetchall()
-        for phash, prev_hash, size, last_access in page_rows:
-            if os.path.exists(self._page_path(phash)):
+        for phash, prev_hash, size, last_access, seg, seg_off, seg_hdrp in page_rows:
+            loc = (seg, seg_off, seg_hdrp) if seg is not None and seg_off is not None else None
+            if phash in records:
+                if loc is None:
+                    loc = records[phash][0]         # row of a page written before the index carried the location
+                    conn.execute("UPDATE pages SET seg = ?, seg_off = ?, seg_hdrp = ? WHERE phash = ?",
+                                 (*loc, phash))
+                self.pages[phash] = {"prev_hash": prev_hash, "size": size, "last_access": last_access}
+                self.page_seg[phash] = loc
+            elif os.path.exists(self._page_path(phash)):
                 self.pages[phash] = {"prev_hash": prev_hash, "size": size, "last_access": last_access}
             else:
                 conn.execute("DELETE FROM pages WHERE phash = ?", (phash,))
@@ -494,8 +734,20 @@ class DiskPageCache:
                         os.remove(path)
                         continue
                     self.pages[phash] = {"prev_hash": meta["prev_hash"], "size": os.path.getsize(path), "last_access": 0}
-                    conn.execute("INSERT OR REPLACE INTO pages VALUES (?, ?, ?, ?)",
+                    conn.execute("INSERT OR REPLACE INTO pages (phash, prev_hash, size, last_access) "
+                                 "VALUES (?, ?, ?, ?)",
                                  (phash, meta["prev_hash"], self.pages[phash]["size"], 0))
+            # Records with no row at all (a lost index, a write killed between append and insert, or a row a
+            # sibling reclaimed): restored under the nominal currency the tier budgets in
+            for phash, (loc, prev_hash, size) in records.items():
+                if phash in self.pages:
+                    continue
+                self.pages[phash] = {"prev_hash": prev_hash, "size": size, "last_access": 0}
+                self.page_seg[phash] = loc
+                conn.execute("INSERT OR REPLACE INTO pages (phash, prev_hash, size, last_access, seg, seg_off, "
+                             "seg_hdrp) VALUES (?, ?, ?, ?, ?, ?, ?)", (phash, prev_hash, size, 0, *loc))
+            if self.segments_on:
+                self._purge_spent_segments()
             for name in os.listdir(self.states_dir):
                 path = os.path.join(self.states_dir, name)
                 try:
@@ -528,9 +780,15 @@ class DiskPageCache:
 
     @staticmethod
     def _dir_size(path: str) -> int:
+        """Bytes a directory holds on disk, as the root budget charges them. SQLite's write-ahead sidecars
+        are not among them: they are volatile (checkpointed away), and the process that opens a sibling's
+        index to reclaim from it spawns them there itself — counting them would make the sibling grow from
+        the reclaiming's own visit and the budget flap"""
         total = 0
         for dirpath, _, filenames in os.walk(path):
             for name in filenames:
+                if name.endswith(("-wal", "-shm", "-journal")):
+                    continue
                 try:
                     total += os.path.getsize(os.path.join(dirpath, name))
                 except OSError:
@@ -607,14 +865,26 @@ class DiskPageCache:
                 others += self._dir_size(path)
                 continue
             try:
-                pages = {h: (ph, sz, la) for h, ph, sz, la in conn.execute("SELECT phash, prev_hash, size, last_access FROM pages")}
+                try:
+                    pages = {h: (ph, sz, la, None if sg is None else (sg, so, sh))
+                             for h, ph, sz, la, sg, so, sh
+                             in conn.execute("SELECT phash, prev_hash, size, last_access, seg, seg_off, seg_hdrp "
+                                             "FROM pages")}
+                except sqlite3.OperationalError:
+                    # an index written before the location columns: entries can still be taken, but only
+                    # their per-page files can be removed — a segment record of such a directory stays
+                    conn.rollback()
+                    pages = {h: (ph, sz, la, None) for h, ph, sz, la
+                             in conn.execute("SELECT phash, prev_hash, size, last_access FROM pages")}
                 states = {h: (sz, la) for h, sz, la in conn.execute("SELECT phash, size, last_access FROM states")}
             except sqlite3.Error:
                 conn.close()
                 others += self._dir_size(path)
                 continue
-            used = sum(v[1] for v in pages.values()) + sum(v[0] for v in states.values()) + overhead
-            others += used
+            # What a directory holds is what it measures: the same walk _reclaim_root charges the root
+            # budget with, so the two views of the root cannot drift apart (segment records carry their
+            # _ODIO padding here, the index files and the manifest with them)
+            others += self._dir_size(path)
             sibs.append({"path": path, "conn": conn, "pages": pages, "states": states, "dirty": False})
         return sibs, others
 
@@ -637,7 +907,7 @@ class DiskPageCache:
         heap = []
         for i, s in enumerate(sibs):
             children = {h: 0 for h in s["pages"]}
-            for h, (ph, _, _) in s["pages"].items():
+            for h, (ph, _, _, _) in s["pages"].items():
                 if ph is not None and ph in children:
                     children[ph] += 1
             s["children"] = children
@@ -684,8 +954,12 @@ class DiskPageCache:
                 _, i, kind, h = heapq.heappop(heap)
                 s = sibs[i]
                 if kind == "page":
-                    ph, sz, _ = s["pages"].pop(h)
+                    ph, sz, _, loc = s["pages"].pop(h)
                     self._remove_file(os.path.join(s["path"], "pages", h[:1].hex(), h.hex() + ".kv"))
+                    if loc is not None:
+                        # blank the sibling's segment record as our own drops do, so the page does not
+                        # rise again when that directory opens
+                        self._punch_record(os.path.join(s["path"], "segments", f"seg-{loc[0]:06d}.kv"), loc[1])
                     s["conn"].execute("DELETE FROM pages WHERE phash = ?", (h,))
                     self.metrics["pages_reclaimed"] = self.metrics.get("pages_reclaimed", 0) + 1
                     if h in s["states"]:
@@ -888,6 +1162,14 @@ class DiskPageCache:
         return phash in self.states or phash in self.pending_states
 
 
+    def room_for(self, nbytes: int) -> bool:
+        """Whether a write of nbytes fits this directory's share without evicting anything. The offer-side
+        test the idle flush uses to keep from rewriting the disk full of cold pages (see _make_room,
+        which makes room by evicting instead)"""
+        with self._lock:
+            return self.total_size + nbytes <= self.max_size
+
+
     def page_prev_hash(self, phash: bytes):
         return self.pages[phash]["prev_hash"]
 
@@ -922,7 +1204,8 @@ class DiskPageCache:
                     marks = ",".join("?" * len(chunk))
                     if table == "pages":
                         rows = self._query_conn.execute(
-                            f"SELECT phash, prev_hash, size, last_access FROM pages WHERE phash IN ({marks})", chunk
+                            f"SELECT phash, prev_hash, size, last_access, seg, seg_off, seg_hdrp FROM pages "
+                            f"WHERE phash IN ({marks})", chunk
                         ).fetchall()
                     else:
                         rows = self._query_conn.execute(
@@ -931,11 +1214,16 @@ class DiskPageCache:
                     with self._lock:
                         for row in rows:
                             if table == "pages":
-                                phash, prev_hash, size, last_access = row
+                                phash, prev_hash, size, last_access, seg, seg_off, seg_hdrp = row
                                 if phash in self.pages or phash in self.pending_pages or \
                                         ("page", phash) in self.pending_deletes:
                                     continue
-                                self.pages[phash] = {"prev_hash": prev_hash, "size": size, "last_access": last_access}
+                                self.pages[phash] = {"prev_hash": prev_hash, "size": size,
+                                                     "last_access": last_access}
+                                if seg is not None and seg_off is not None:
+                                    # the row of the other process carries where its record sits, so the
+                                    # adopted page reads from the segment instead of missing on the old path
+                                    self.page_seg[phash] = (seg, seg_off, seg_hdrp)
                                 self.metrics["pages_adopted"] += 1
                             else:
                                 phash, size, last_access, position = row
@@ -961,7 +1249,15 @@ class DiskPageCache:
     @property
     def page_file_size(self) -> int:
         """Size of one page file, as write_page reserves it"""
-        return len(PAGE_MAGIC) + _HEADER.size + 256 + PAGE_SIZE * 8 + self.image_size
+        return self.nominal_page_size(PAGE_SIZE * 8)
+
+
+    def nominal_page_size(self, tokens_len: int) -> int:
+        """The budget currency of one page: the bytes write_page reserves and the bytes a store publishes,
+        in the file layout and in the segment store alike. _make_room, room_for and the idle flush's
+        hold-back all price pages at this unit, so reserved and published must agree (a segment record
+        physically spans rec_len bytes of _ODIO-padded blocks — that is layout, not accounting)"""
+        return len(PAGE_MAGIC) + _HEADER.size + 256 + tokens_len + self.image_size
 
 
     def chain_prev(self, phash: bytes):
@@ -992,6 +1288,30 @@ class DiskPageCache:
         self._enqueue(("touch", kind, phash, meta["last_access"]))
 
 
+    def note_hit(self, phash: bytes):
+        """
+        Recency feedback from the tier above: a page the CPU pool served never reaches the read paths, so
+        its mirror entry kept the stamp of its write and _build_order could hand the durable copy of the
+        busiest page in the pool to the next reclaim. The mirror is always refreshed, because it is what
+        eviction reads; the index row is rewritten at most once per _TOUCH_INTERVAL, because a tier hit
+        happens for every restored page and the row only ever has to approximate the mirror (it orders a
+        restart and a sibling's root-wide reclaim, not this tier's own evictions). index_access is the stamp
+        last written to the row; it lives only in the mirror, seeded from last_access, which is exactly the
+        value the row holds when no hit has been persisted yet.
+        """
+        with self._lock:
+            meta = self.pages.get(phash)
+            if meta is None:
+                return        # page exists only in a higher tier: nothing to keep fresh
+            stamp = self._stamp()
+            persist = stamp - meta.get("index_access", meta["last_access"]) >= _TOUCH_INTERVAL * 1000
+            meta["last_access"] = stamp
+            if not persist:
+                return
+            meta["index_access"] = stamp
+        self._enqueue(("touch", "page", phash, stamp))
+
+
     def write_page(self, phash: bytes, prev_hash: bytes | None, tokens: torch.Tensor, slot: int, events: list,
                    persistable: bool = True):
         """
@@ -1011,7 +1331,7 @@ class DiskPageCache:
             self.metrics["skipped_mm"] += 1
             return False
         tokens_bytes = tokens.contiguous().numpy().tobytes()
-        size = len(PAGE_MAGIC) + _HEADER.size + 256 + len(tokens_bytes) + self.image_size
+        size = self.nominal_page_size(len(tokens_bytes))
         markers = None
         if self.tp_groups:
             # The ranks write straight into the file, so it has to exist before they are told; the dispatch
@@ -1032,7 +1352,8 @@ class DiskPageCache:
                 if markers is not None:
                     self._remove_tmp(tmp)
                 return False
-            self.total_size += size         # reserved; corrected to the file size once written
+            self.total_size += size         # reserved in the nominal currency; the segment store publishes it unchanged,
+                                # the file store corrects it to the written file size (near-identical)
             self.pending_pages.add(phash)
             self._enqueue(("page", phash, prev_hash, tokens_bytes, slot, events, size, markers))
         return True
@@ -1109,6 +1430,9 @@ class DiskPageCache:
         """
         if phash in self.states or phash in self.pending_states or not self._can_write():
             return False
+        if self._unchanged_redrop(phash, stashed.get("position", 0)):
+            self.metrics["state_rewrites_suppressed"] += 1
+            return False
         if not force and not self._spaced(phash, stashed.get("position", 0)):
             self.metrics["state_candidates_dropped"] += 1
             return False
@@ -1129,6 +1453,24 @@ class DiskPageCache:
             return False
         self._enqueue(("state", phash, stashed, size, layout))
         return True
+
+
+    def _unchanged_redrop(self, phash: bytes, position: int) -> bool:
+        """
+        Whether an offer of a checkpoint the tier already dropped is unchanged: the same anchor page (the key
+        is its content hash, covering the whole chain below it) at the same position (the index row's field).
+        Such an offer would write bytes identical to the file the drop removed, so the rewrite is suppressed;
+        an offer whose position moved drops the record and writes for real.
+        """
+        with self._lock:
+            prev = self._dropped_states.get(phash)
+            if prev is None:
+                return False
+            if prev != position:
+                del self._dropped_states[phash]
+                self._dropped_fifo.remove(phash)
+                return False
+            return True
 
 
     def _state_layout(self, phash: bytes, top: dict, sides: dict) -> dict:
@@ -1175,7 +1517,7 @@ class DiskPageCache:
                         continue
                     tensors = []
                     struct = pack_stash(v, tensors)
-                    key = keymap.get(k, k if isinstance(k, str) else str(k))
+                    key = _encode_layer_key(keymap.get(k, k))
                     assert key not in layers, f"two recurrent layers stash under the name {key}"
                     layers[key] = {
                         "struct": struct,
@@ -1395,12 +1737,15 @@ class DiskPageCache:
 
     def _can_write(self) -> bool:
         """Main thread. Return False when no new write may start: closed, disabled, paused after a full disk,
-        or free space below min_free (examined at most each 5 seconds)"""
+        paused after a stream-capture conflict, or free space below min_free (examined at most each 5 seconds)"""
         if self._closed or self.write_disabled:
             return False
         now = time.time()
         if now < self._space_pause_until:
             self.metrics["skipped_low_space"] = self.metrics.get("skipped_low_space", 0) + 1
+            return False
+        if now < self._capture_pause_until:
+            self.metrics["skipped_capture"] = self.metrics.get("skipped_capture", 0) + 1
             return False
         if now - self._space_checked > 5.0:
             self._space_checked = now
@@ -1496,6 +1841,11 @@ class DiskPageCache:
         table = self.pages if kind == "page" else self.states
         meta = table.pop(phash)
         self.total_size -= meta["size"]
+        if kind == "state":
+            if len(self._dropped_fifo) >= _DROPPED_STATES_CAP:
+                self._dropped_states.pop(self._dropped_fifo.popleft(), None)
+            self._dropped_states[phash] = meta["position"]
+            self._dropped_fifo.append(phash)
         self.pending_deletes.add((kind, phash))
         self._enqueue(("delete", kind, phash))
 
@@ -1609,6 +1959,8 @@ class DiskPageCache:
                         except FileNotFoundError:
                             pass
                         conn.execute(f"DELETE FROM {'pages' if k == 'page' else 'states'} WHERE phash = ?", (phash,))
+                        if k == "page":
+                            self._seg_forget(phash)
                         with self._lock:
                             self.pending_deletes.discard((k, phash))
                     elif kind == "reclaim":
@@ -1626,10 +1978,12 @@ class DiskPageCache:
                     elif kind == "flush":
                         conn.commit()
                         self._touch_dir()
+                        self._seg_sync()
                         op[1].set()
                     elif kind == "stop":
                         conn.commit()
                         self._touch_dir()
+                        self._seg_close()
                         self._report_activity()
                         op[1].set()
                         return
@@ -1652,7 +2006,11 @@ class DiskPageCache:
             conn.close()
 
 
-    _REPORTED = ("page_writes", "page_write_bytes", "state_writes", "page_reads", "page_read_bytes", "state_reads")
+    _REPORTED = ("page_writes", "page_write_bytes", "state_writes", "page_reads", "page_read_bytes", "state_reads",
+                 # Without these, a tier that throws work away is indistinguishable from one that never had it:
+                 # the save/restore halves only show what landed, never what was dropped before it could.
+                 "states_pruned", "state_candidates_dropped", "skipped_low_space", "skipped_budget", "write_errors",
+                 "legacy_states_skipped")
 
     def _note_activity(self):
         """Writer thread. Start an activity summary, or write the current one if it is 10 seconds old"""
@@ -1681,6 +2039,11 @@ class DiskPageCache:
         if d["page_reads"] or d["state_reads"]:
             parts.append(f"restored {d['page_reads']} pages ({d['page_reads'] * PAGE_SIZE} tokens) and "
                          f"{d['state_reads']} checkpoints")
+        discarded = [(k, d[k]) for k in ("states_pruned", "state_candidates_dropped", "skipped_low_space",
+                                         "skipped_budget", "write_errors",
+                                         "legacy_states_skipped") if d[k]]
+        if discarded:
+            parts.append("discarded: " + ", ".join(f"{k} {v}" for k, v in discarded))
         if not parts:
             return
         logger.info(
@@ -1711,6 +2074,15 @@ class DiskPageCache:
                 self._state_written(op[1])
             out_of_space = isinstance(e, OSError) and e.errno in (errno.ENOSPC, errno.EDQUOT)
             if self.write_disabled:
+                return
+            if _is_capture_conflict(e):
+                # Someone else's CUDA-graph capture made our event wait fail. The tier is healthy, so
+                # this must not spend the consecutive-failure budget: 3 of those, over a few
+                # milliseconds of capture, spent the disk tier for a whole production session (2026-11-19)
+                if time.time() >= self._capture_pause_until:
+                    logger.warning(f"Disk cache tier: {kind} failed ({e}); writes paused for 5 seconds "
+                          f"(restores from what is already on disk continue)")
+                self._capture_pause_until = time.time() + 5.0
                 return
             if out_of_space:
                 # Pause, do not stop: space comes back when files are removed. A full disk is not a fault of
@@ -1773,6 +2145,9 @@ class DiskPageCache:
     def _do_write_page(self, conn, phash, prev_hash, tokens_bytes, slot, events, size, markers = None):
         for ev in events:
             ev.synchronize()
+        if self.segments_on and markers is None:
+            self._write_seg_page(conn, phash, prev_hash, tokens_bytes, slot, size)
+            return
         path = self._page_path(phash)
         tmp = path + self._tmp_suffix
         slab = self.cpu_tier.slab_view(slot)
@@ -1812,7 +2187,8 @@ class DiskPageCache:
             self.total_size += actual - size
             if phash in self.state_candidates:
                 self._ready_states.append(phash)
-        conn.execute("INSERT OR REPLACE INTO pages VALUES (?, ?, ?, ?)", (phash, prev_hash, actual, stamp))
+        conn.execute("INSERT OR REPLACE INTO pages (phash, prev_hash, size, last_access) VALUES (?, ?, ?, ?)",
+                     (phash, prev_hash, actual, stamp))
         self.metrics["page_writes"] += 1
         self.metrics["page_write_bytes"] += actual
 
@@ -1894,6 +2270,7 @@ class DiskPageCache:
                 self.total_size -= old["size"]
             self.states[phash] = {"size": actual, "last_access": stamp, "position": position}
             self.total_size += actual - size
+            self._dropped_states.pop(phash, None)
             self._state_written(phash)
         conn.execute("INSERT OR REPLACE INTO states VALUES (?, ?, ?, ?)", (phash, actual, stamp, position))
         self.metrics["state_writes"] += 1
@@ -1910,6 +2287,333 @@ class DiskPageCache:
         deferred = self._deferred_release.pop(id(stashed), None)
         if deferred is not None:
             deferred[1](deferred[0])
+
+
+    # -- segment store -----------------------------------------------------------------------------------------
+
+    def _seg_path(self, sid: int) -> str:
+        return os.path.join(self.segments_dir, f"seg-{sid:06d}.kv")
+
+
+    def _seg_allowed(self) -> int:
+        """How many segment files the current share of the root tolerates, plus one spare. The on-disk
+        footprint of the store stays within about _SEG_CAP of max_size however the budget grows"""
+        return max(2, (self.max_size + _SEG_CAP - 1) // _SEG_CAP + 1)
+
+
+    def _seg_rfd(self, sid: int) -> int:
+        """Direct read fd of a segment, opened on first read and shared afterwards"""
+        with self._lock:
+            fd = self._seg_rfds.get(sid)
+            if fd is None:
+                fd = os.open(self._seg_path(sid), os.O_RDONLY | os.O_DIRECT)
+                self._seg_rfds[sid] = fd
+            return fd
+
+
+    def _seg_rotate(self) -> bool:
+        """Writer thread: seal the current segment and open the next free one. A sealed segment is reused
+        (truncated) once every page of it has been evicted; False when no segment is free"""
+        if self._seg_wfd is not None:
+            try:
+                os.fsync(self._seg_wfd)
+            except OSError:
+                pass
+            os.close(self._seg_wfd)
+            self._seg_wfd = None
+        allowed = self._seg_allowed()
+        sid = None
+        for _ in range(allowed):
+            cand = self.seg_next % allowed
+            self.seg_next = (self.seg_next + 1) % allowed
+            if cand == self._seg_w_id or self.seg_members.get(cand):
+                continue
+            sid = cand
+            break
+        if sid is None:
+            self.metrics["skipped_no_segment"] += 1
+            return False
+        os.makedirs(self.segments_dir, exist_ok = True)
+        # The file grows with its content (_write_seg_page extends it per record): a pre-allocated empty
+        # tail would inflate _dir_size, and the root budget charges a directory by the bytes it holds
+        fd = os.open(self._seg_path(sid), os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_DIRECT, 0o644)
+        self._seg_wfd = fd
+        self._seg_w_id = sid
+        self._seg_w_off = 0
+        self.seg_members.setdefault(sid, set())
+        self.seg_seen.add(sid)
+        self.metrics["seg_rotations"] += 1
+        return True
+
+
+    def _write_seg_page(self, conn, phash, prev_hash, tokens_bytes, slot, size):
+        """
+        Writer thread: append the page image as one record of the current segment — a header block (magic,
+        descriptor, json header, token ids, zero-padded to _ODIO) and the image (zero-padded to _ODIO) —
+        through one aligned bounce buffer. IO errors propagate to the writer loop's failure path.
+        """
+        slab = self.cpu_tier.slab_view(slot)
+        crc = zlib.crc32(memoryview(slab.numpy()), zlib.crc32(tokens_bytes)) if slab is not None else None
+        hdr_json = self._page_header(phash, prev_hash, crc)
+        hlen, tlen = len(hdr_json), len(tokens_bytes)
+        hdr_pad = _round_odio(len(SEG_MAGIC) + _HEADER.size + hlen + tlen)
+        img = self.local_bytes
+        rec_len = hdr_pad + _round_odio(img)
+        if self._seg_wfd is None or self._seg_w_off + rec_len > _SEG_CAP:
+            if not self._seg_rotate():
+                with self._lock:
+                    self.pending_pages.discard(phash)
+                    self.total_size -= size
+                return
+        buf = _tls_buf("seg_write", rec_len)
+        head = SEG_MAGIC + _HEADER.pack(hlen, tlen) + hdr_json + tokens_bytes
+        buf.view[:hdr_pad] = head + b"\0" * (hdr_pad - len(head))
+        if slab is not None:
+            src = _ct_array(memoryview(slab.numpy()))
+            ctypes.memmove(buf.addr + hdr_pad, ctypes.addressof(src), img)
+        pad_tail = _round_odio(img) - img
+        if pad_tail:
+            buf.view[hdr_pad + img:rec_len] = b"\0" * pad_tail
+        off = self._seg_w_off
+        try:
+            os.posix_fallocate(self._seg_wfd, off, rec_len)     # the file grows with its content
+        except OSError:
+            pass                                                # extents are a favour; the write extends too
+        os.pwritev(self._seg_wfd, [buf.view[:rec_len]], off)
+        self._seg_w_off += rec_len
+        with self._lock:
+            self.pending_pages.discard(phash)
+            stamp = self._stamp()
+            self.pages[phash] = {"prev_hash": prev_hash, "size": size, "last_access": stamp}
+            self.page_seg[phash] = (self._seg_w_id, off, hdr_pad)
+            self.seg_members[self._seg_w_id].add(phash)
+            if phash in self.state_candidates:
+                self._ready_states.append(phash)
+        conn.execute("INSERT OR REPLACE INTO pages (phash, prev_hash, size, last_access, seg, seg_off, seg_hdrp) "
+                     "VALUES (?, ?, ?, ?, ?, ?, ?)", (phash, prev_hash, size, stamp, self._seg_w_id, off, hdr_pad))
+        self.metrics["page_writes"] += 1
+        self.metrics["page_write_bytes"] += rec_len
+
+
+    def _read_seg_page(self, loc, phash: bytes, slab):
+        """Read a segment-backed page: header block and image through O_DIRECT into aligned buffers, the
+        image copied into the slab. Same contract as the file path: tokens back, entry dropped on damage"""
+        sid, off, hdr_pad = loc
+        try:
+            fd = self._seg_rfd(sid)
+            hbuf = _tls_buf("seg_head", hdr_pad)
+            if os.preadv(fd, [hbuf.view[:hdr_pad]], off) != hdr_pad:
+                raise ValueError("short header read")
+            raw = bytes(hbuf.view[:hdr_pad])
+            if raw[:len(SEG_MAGIC)] != SEG_MAGIC:
+                raise ValueError("bad magic")
+            hlen, tlen = _HEADER.unpack(raw[len(SEG_MAGIC):len(SEG_MAGIC) + _HEADER.size])
+            if hlen == 0 or _round_odio(len(SEG_MAGIC) + _HEADER.size + hlen + tlen) != hdr_pad:
+                raise ValueError("bad header sizes")
+            base = len(SEG_MAGIC) + _HEADER.size
+            meta = json.loads(raw[base:base + hlen])
+            if meta.get("fingerprint") != self.fingerprint or bytes.fromhex(meta["phash"]) != phash:
+                raise ValueError("bad header")
+            tokens = torch.frombuffer(bytearray(raw[base + hlen:base + hlen + tlen]), dtype = torch.long).clone()
+            if slab is not None:
+                n = self.local_bytes
+                ibuf = _tls_buf("seg_image", n)
+                if os.preadv(fd, [ibuf.view[:_round_odio(n)]], off + hdr_pad) < n:
+                    raise ValueError("short read")
+                dst = _ct_array(memoryview(slab.numpy()))
+                ctypes.memmove(ctypes.addressof(dst), ibuf.addr, n)
+                crc = meta.get("crc32")
+                if crc is not None and zlib.crc32(memoryview(slab.numpy()),
+                                                  zlib.crc32(tokens.numpy().tobytes())) != crc:
+                    raise ValueError("checksum mismatch")
+        except (OSError, ValueError):
+            self._read_missed()
+            with self._lock:
+                if phash in self.pages:
+                    self._drop("page", phash)
+            return None
+        with self._lock:
+            if phash in self.pages:
+                self._touch(self.pages[phash], "page", phash)
+        self.metrics["page_reads"] += 1
+        self.metrics["page_read_bytes"] += self.image_size
+        return tokens
+
+
+    def _scan_segments(self) -> dict:
+        """At open: index every valid record of the existing segment files (header blocks only, buffered —
+        the images stay out of the page cache because they are read back through O_DIRECT). Returns
+        phash -> ((seg, offset, header_pad), prev_hash, nominal size); _reconcile matches the rows against
+        it and does the inserts. A record whose magic was blanked by an eviction or a reclaim is stepped
+        over and stays out of the result (this is what keeps a dropped page from coming back at the next
+        open, without any change to the segment layout)"""
+        records: dict = {}
+        self._seg_complete = set()
+        if not os.path.isdir(self.segments_dir):
+            return records
+        for name in sorted(os.listdir(self.segments_dir)):
+            if not (name.startswith("seg-") and name.endswith(".kv")):
+                continue
+            try:
+                sid = int(name[4:-3])
+            except ValueError:
+                continue
+            self.seg_seen.add(sid)
+            members = self.seg_members.setdefault(sid, set())
+            path = os.path.join(self.segments_dir, name)
+            try:
+                size = os.path.getsize(path)
+            except OSError:
+                continue
+            if size <= 0:
+                self._remove_file(path)
+                self._seg_complete.add(sid)
+                continue
+            complete = False
+            fd = os.open(path, os.O_RDONLY)
+            try:
+                off = 0
+                while off + 2 * _ODIO <= size:
+                    base = os.pread(fd, len(SEG_MAGIC) + _HEADER.size, off)
+                    if len(base) < len(SEG_MAGIC) + _HEADER.size:
+                        break
+                    hlen, tlen = _HEADER.unpack(base[len(SEG_MAGIC):])
+                    hdr_pad = _round_odio(len(SEG_MAGIC) + _HEADER.size + hlen + tlen)
+                    if hdr_pad > 4 * 1024 * 1024:
+                        break
+                    rec_len = hdr_pad + _round_odio(self.image_size)
+                    if off + rec_len > size:
+                        break
+                    if base[:len(SEG_MAGIC)] != SEG_MAGIC:
+                        # A record freed by an eviction or a sibling reclaim keeps its descriptor (its magic
+                        # is blanked in place), so its length is known and the walk steps over it; an
+                        # all-zero block is the unused tail
+                        if hlen == 0:
+                            complete = True
+                            break
+                        off += rec_len
+                        continue
+                    blk = os.pread(fd, hdr_pad, off)
+                    try:
+                        meta = json.loads(blk[len(SEG_MAGIC) + _HEADER.size:
+                                              len(SEG_MAGIC) + _HEADER.size + hlen])
+                    except ValueError:
+                        break
+                    if meta.get("fingerprint") != self.fingerprint:
+                        break
+                    phash = bytes.fromhex(meta["phash"])
+                    prev = bytes.fromhex(meta["prev_hash"]) if meta["prev_hash"] else None
+                    loc = (sid, off, hdr_pad)
+                    members.add(phash)
+                    if phash in records:
+                        stale = self.seg_members.get(records[phash][0][0])
+                        if stale is not None:
+                            stale.discard(phash)
+                    records[phash] = (loc, prev, len(PAGE_MAGIC) + _HEADER.size + 256 + tlen + self.image_size)
+                    self.metrics["scanned"] = self.metrics.get("scanned", 0) + 1
+                    off += rec_len
+                else:
+                    complete = True
+            finally:
+                os.close(fd)
+            if complete and not members:
+                self._remove_file(path)
+                self.metrics["seg_unlinked"] = self.metrics.get("seg_unlinked", 0) + 1
+                self._seg_complete.add(sid)
+            elif complete:
+                self._seg_complete.add(sid)
+        self.seg_next = 0
+        return records
+
+    def _purge_spent_segments(self):
+        """At open, after the mirror settled: a segment every record of which was freed (their magics
+        blanked by evictions or reclaims, none of them read back into the mirror) has nothing left to
+        hold it: unlink it and give the space back"""
+        live: set = set()
+        for loc in self.page_seg.values():
+            live.add(loc[0])
+        for sid in self._seg_complete - live:
+            try:
+                os.unlink(self._seg_path(sid))
+                self.metrics["seg_unlinked"] = self.metrics.get("seg_unlinked", 0) + 1
+            except OSError:
+                pass
+
+
+    @staticmethod
+    def _punch_record(path: str, off: int):
+        """Free one segment record in place: blank its magic. The descriptor bytes stay, so a later scan
+        still knows the record's length and steps over it, but the page it held never comes back. This is
+        the delete of the segment store — the record's bytes stay until the whole segment is unlinked"""
+        try:
+            fd = os.open(path, os.O_WRONLY)
+            try:
+                os.pwrite(fd, b"\x00" * len(SEG_MAGIC), off)
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
+
+
+    def _seg_forget(self, phash: bytes):
+        """Writer thread: a dropped page releases its record; an emptied sealed segment is unlinked, any
+        other keeps the record's slot but loses the record (punched, so a reopen cannot resurrect it)"""
+        dead = None
+        rfd = None
+        punch = None
+        with self._lock:
+            loc = self.page_seg.pop(phash, None)
+            if loc is None:
+                return
+            sid = loc[0]
+            members = self.seg_members.get(sid)
+            if members is not None:
+                members.discard(phash)
+                if not members and sid != self._seg_w_id:
+                    del self.seg_members[sid]
+                    self.seg_seen.discard(sid)
+                    dead = sid
+                    rfd = self._seg_rfds.pop(sid, None)
+                else:
+                    punch = loc
+        if dead is not None:
+            if rfd is not None:
+                try:
+                    os.close(rfd)
+                except OSError:
+                    pass
+            try:
+                os.unlink(self._seg_path(dead))
+                self.metrics["seg_unlinked"] += 1
+            except OSError:
+                pass
+        elif punch is not None:
+            self._punch_record(self._seg_path(punch[0]), punch[1])
+
+
+    def _seg_sync(self):
+        """Writer thread: make appended records durable (on flush)"""
+        if self._seg_wfd is not None:
+            try:
+                os.fsync(self._seg_wfd)
+            except OSError:
+                pass
+
+
+    def _seg_close(self):
+        """Writer thread: sync and release the segment fds at stop"""
+        self._seg_sync()
+        if self._seg_wfd is not None:
+            os.close(self._seg_wfd)
+            self._seg_wfd = None
+        with self._lock:
+            rfds = list(self._seg_rfds.values())
+            self._seg_rfds.clear()
+        for fd in rfds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
     # -- read path ---------------------------------------------------------------------------------------------
@@ -1938,6 +2642,11 @@ class DiskPageCache:
         """Read this process's part of the page image for phash into `slab` (a CPU-tier slab view, None when
         there is no local part). Returns the page's token ids, or None if the file is missing or invalid (the
         entry is then dropped from the index)"""
+        if self.segments_on:
+            with self._lock:
+                loc = self.page_seg.get(phash)
+            if loc is not None:
+                return self._read_seg_page(loc, phash, slab)
         r = self._read_tokens(phash)
         if r is None:
             return None
@@ -1948,6 +2657,7 @@ class DiskPageCache:
                     f.seek(meta["image_offset"])
                     if f.readinto(memoryview(slab.numpy())) != self.local_bytes:
                         raise ValueError("short read")
+                    _fadvise_dontneed(f.fileno(), 0, 0)
                 crc = meta.get("crc32")
                 if crc is not None and zlib.crc32(memoryview(slab.numpy()), zlib.crc32(tokens.numpy().tobytes())) != crc:
                     raise ValueError("checksum mismatch")
@@ -1999,7 +2709,16 @@ class DiskPageCache:
                         d["tp_handle"] = handle
                     else:
                         keymap = self._side_keymap(side)
-                        inverse = {v: k for k, v in keymap.items()} if keymap else {}
+                        if any(_is_legacy_layer_key(key) for key in info["layers"]):
+                            # Written by the pre-encoding tier (format 2): bare-side layer keys were
+                            # stringified, so they cannot be mapped back onto the live layers. Dropping
+                            # it lets the GC reclaim the blob instead of failing every restore. Checked
+                            # on both sides: on the TP side a stringified key simply misses `inverse`,
+                            # lands in the state dict as a string and re-plants the KeyError that
+                            # _encode_layer_key exists to prevent.
+                            self.metrics["legacy_states_skipped"] += 1
+                            raise ValueError("state written by the pre-encoding tier (stringified layer keys)")
+                        inverse = {_encode_layer_key(v): k for k, v in keymap.items()} if keymap else {}
                         for key, entry in info["layers"].items():
                             tensors = []
                             for t in entry["tensors"]:
@@ -2008,7 +2727,7 @@ class DiskPageCache:
                                 if f.readinto(_raw(tensor)) != t["nbytes"]:
                                     raise ValueError("short read")
                                 tensors.append(tensor)
-                            d[inverse.get(key, key)] = unpack_stash(entry["struct"], tensors)
+                            d[inverse.get(key, _decode_layer_key(key))] = unpack_stash(entry["struct"], tensors)
                         # A file that doesn't hold every layer of this cache can't be restored from
                         if keymap and not all(k in d for k in keymap):
                             host_pool.give(d)
@@ -2095,8 +2814,9 @@ class DiskPageCache:
 
     def prefetch(self, hashes: list, serial: int):
         """Promote the pages of a coming allocation from disk into the CPU tier ahead of time, in prefix order,
-        up to the in-flight bound; the allocation promotes synchronously whatever this did not reach. Pages
-        another process wrote to the directory are adopted first, so they are promoted like any other"""
+        up to the in-flight bound; the allocation starts the promotion itself for whatever this did not reach
+        and consumes it in stream order. Pages another process wrote to the directory are adopted first, so
+        they are promoted like any other"""
         self.adopt(hashes)
         pt = self.pagetable
         for h in hashes:

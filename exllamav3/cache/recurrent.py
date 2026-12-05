@@ -1,8 +1,11 @@
 from collections import OrderedDict
 from ..constants import PAGE_SIZE
+import logging
 import torch
 from ..util.memory import malloc_trim
 import threading
+
+logger = logging.getLogger(__name__)
 
 
 def is_content_hash(h: bytes) -> bool:
@@ -218,11 +221,14 @@ class RecurrentCache(OrderedDict):
             self.move_to_end(key)
             self._settle(self[key])
         if key in self:
-            return self[key]
+            stashed = self[key]
+            logger.debug("restore key=%s pos=%s slot=%s src=ram" % (str(key)[:12], stashed.get("position"), stashed.get("tp_handle")))
+            return stashed
         if self.disk_tier is not None:
             stashed = self.disk_tier.read_state(key)
             if stashed is not None:
                 self._insert(key, stashed, persist = False)
+                logger.debug("restore key=%s pos=%s slot=%s src=disk" % (str(key)[:12], stashed.get("position"), stashed.get("tp_handle")))
                 return stashed
         return default
 
@@ -262,6 +268,8 @@ class RecurrentCache(OrderedDict):
     def recycle(self, stashed: dict):
         """Hand a stash that never entered the cache back to the pool, for the next stash to reuse. Nothing
         reaches the allocator and no disk write can be pending, so this doesn't count towards a trim"""
+        self._settle(stashed)  # a rolling stash made through the pipeline may still be filling on a worker;
+        # never hand buffers to the pool while a copy into them is in flight (eviction paths settle via _release)
         host_pool.give(stashed)
         self._release_tp(stashed, trim = False)
 
@@ -337,6 +345,8 @@ class RecurrentCache(OrderedDict):
             self.unwritten.append((key, stashed))
         elif persist and self.disk_tier is not None and is_content_hash(key):
             self.disk_tier.note_state(key, stashed)
+        if persist:
+            logger.debug("save key=%s pos=%s slot=%s deferred=%s" % (str(key)[:12], stashed.get("position"), stashed.get("tp_handle"), deferred))
 
 
     def prune_stranded(self) -> int:
@@ -348,13 +358,14 @@ class RecurrentCache(OrderedDict):
         """
         if self.pagetable is None:
             return 0
-        stranded = [k for k in self if not self.pagetable.is_resumable(k)]
-        for k in stranded:
+        stranded = [(k, self[k].get("position"), self[k].get("tp_handle")) for k in self if not self.pagetable.is_resumable(k)]
+        for k, _, _ in stranded:
             popped = self.pop(k)
             self.metrics["stash_pruned"] += 1
             self._release(popped)
         if stranded:
             self.update_total_size()
+        logger.debug("poolpass dropped=%d pos=%s slot=%s" % (len(stranded), [p for _, p, _ in stranded][:12], [h for _, _, h in stranded][:12]))
         return len(stranded)
 
 

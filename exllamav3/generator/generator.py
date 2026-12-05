@@ -1,22 +1,55 @@
 from __future__ import annotations
 import logging
+import os
 import torch
 import os
 from ..model.model import Model
 from ..model.prefill_pipeline import PrefillPipeline
 from ..cache.cache import Cache
 from ..cache.recurrent import RecurrentCache, PairedState, host_pool, mp_host_pool_release
+from ..modules.short_conv import CheckpointStale
 from ..tokenizer.tokenizer import Tokenizer
 from ..constants import PAGE_SIZE
+
+_REPLAY_DEBUG = os.environ.get("EXL3_REPLAY_DEBUG", "0") == "1"
+_REPLAY_OPT = os.environ.get("EXL3_REPLAY_OPT", "0") == "1"
+_REPLAY_HYST = os.environ.get("EXL3_REPLAY_HYST", "0") == "1"
+_SD_FASTSYNC = os.environ.get("EXL3_SD_FASTSYNC", "1") == "1"
+# Optional width gate: when > 0, rounds proposing fewer than this many tokens
+# take the serial path (theory: narrow rounds barely amortize the fast path's
+# one full-device sync). MEASURED 2026-10-13 (ABAB quads, interleaved harness,
+# util covariate): gate ON loses (same-session ratios -5.7/-28.8/+12.8/-15.9%),
+# gate OFF holds the only large wins (+64/+101%). Default OFF; knob kept for
+# flagship sweeps where per-step time dwarfs sync cost differently.
+_SD_FAST_MINW = int(os.environ.get("EXL3_SD_FAST_MINW", "0"))
+
+# [GS] chunked-verify16: a wide verify round pads every row to the global max width and
+# computes the whole rectangle even though acceptance is a prefix per row (generator.py
+# rectangular pass): a row that rejects at token p still pays the model for columns p+1..W,
+# and non-fired rows pay full width for ≤5 accepted. Such a round instead iterates as
+# sequential sub-rounds of _CHUNK_VERIFY_CAP tokens inside one pass: total tokens per pass
+# are preserved on full accepts (copy-dominated replay), and a rejecting row stops its
+# sub-round loop, forfeiting only the columns that verification would have rejected anyway.
+# A/B benches (paired interleaved): replay16 gave 8-stream +7.0%, the transform path
+# +11.1% (ppa 1.07→1.00, acc 74.6→80.4%). NOT a claim about attention tiers: generic-tier
+# NVFP4 staging is not width-triggered at batch>1 (measured C arm at q_len=16 still hot).
+# Marker: chunked-verify16. Default ON in code; rounds at or below the cap take the
+# single-pass path unchanged.
+_CHUNK_VERIFY_CAP = 16  # sub-round width: 1 lead token + 15 draft columns
+
+from ..ext import exllamav3_ext as ext
 from ..util import cuda_sync_active
 from ..ext import exllamav3_ext as ext
 
 logger = logging.getLogger(__name__)
 from ..util.memory import malloc_trim
+from .admission import (admits, refusal_reason, prompt_cost_granules, GRANULE_BYTES,
+                        DEFAULT_ADMISSION_MARGIN_GRANULES, DEFAULT_ADMISSION_STARVE_LIMIT_SKIPS)
 from .pagetable import PageTable, is_content_hash
 from .cpu_cache import CPUPageCache
 from .disk_cache import DiskPageCache
 from .draft_confidence import DraftConfidenceCalibrator
+from . import depth_telemetry as _dt
 from ..model.moe_cpu_host import set_moe_cpu_hot
 from ..modules.block_sparse_mlp_cpu import promote_tick
 from .job import Job
@@ -52,6 +85,8 @@ class Generator:
         max_chunk_size: int = 2048,
         shared_chunk_size: int | None = None,
         prefill_cooldown: int | None = 4,
+        admission_margin_granules: int | None = DEFAULT_ADMISSION_MARGIN_GRANULES,
+        admission_starve_limit_skips: int | None = DEFAULT_ADMISSION_STARVE_LIMIT_SKIPS,
         max_q_size: int = 8,
         draft_model: Model | None = None,
         draft_cache: Cache | None = None,
@@ -77,6 +112,8 @@ class Generator:
         hybrid_draft_tokens: int = 0,
         draft_max_rows: int = 0,
         sparse_draft_head: int = 0,
+        replay_max_tokens: int = 0,
+        replay_gate_rounds: int = 2,
         **kwargs
     ):
         """
@@ -115,6 +152,16 @@ class Generator:
             pace while prompt ingestion takes one chunk every prefill_cooldown + 1 calls. With several prompts
             waiting, they take turns, one chunk per pass. Default is 4. Set to 0 for a prefill pass on every
             iteration, as when no job is generating
+
+        :param admission_margin_granules:
+            Headroom in VRAM granules (20 MiB each) demanded on top of a job's prompt-tier
+            cost before iterate_start_jobs() admits it (see generator/admission.py for the
+            tiers and their calibration). A job that cannot be admitted stays queued, like
+            one that is short of cache pages, and starts when memory frees; a job with
+            nothing left to ingest never waits. Default 8 (=160 MiB); 0 admits whenever the
+            tier cost alone fits. Ignored on a device whose free memory cannot be read.
+            An upper config layer may pass None (an explicit null in its own config file):
+            that is treated exactly as the default, never as an error.
 
         :param max_q_size:
             Maximum number of tokens to evaluate per sequence during generation. Leave this at the default
@@ -301,9 +348,33 @@ class Generator:
             from .ngram import NgramCorpus
             self.ngram_corpus = NgramCorpus(ngram_corpus, tokenizer)
         self.ngram_match_min = ngram_match_min
+        # Sparse drafting head + row-ceiling bookkeeping (upstream 47d42fea). The merge kept the iterate()
+        # call sites but not these initializers; this constructor takes neither sparse_draft_head nor
+        # draft_max_rows yet, so the head stays off and the window untrimmed until those args are wired.
+        self.sparse_head = None
+        self._sparse_flag = False
+        self.draft_max_rows = 0
+        self._draft_window_last = None
         # The widest verification pass any round can take: the regular drafter's window or a hybrid draft
         self.hybrid_draft_tokens = max(0, hybrid_draft_tokens or 0)
-        self.max_draft_tokens = max(self.num_draft_tokens, self.hybrid_draft_tokens)
+        # Verified replay: hazard-adaptive widening of the hybrid lane past its static
+        # width, gated on fully-accepted hybrid rounds. 0 keeps the lane at H (off).
+        self.replay_max_tokens = max(0, replay_max_tokens or 0)
+        if self.replay_max_tokens:
+            if self.hybrid_draft_tokens <= 0:
+                raise ValueError("replay_max_tokens requires hybrid_draft_tokens > 0")
+            self.replay_max_tokens = max(self.replay_max_tokens, self.hybrid_draft_tokens)
+        self.replay_gate_rounds = max(1, int(os.environ.get("EXL3_REPLAY_GATE", replay_gate_rounds)))
+        self.max_draft_tokens = max(self.num_draft_tokens, self.hybrid_draft_tokens,
+                                    self.replay_max_tokens)
+        # Warm-start (user system evidence 2026-10-13: 707 rounds fully-accepted AT
+        # the cap, while every new request re-paid the 24->48->96->128 ladder from
+        # cold). Generator-level bandit memory: a new job seeds its widen width
+        # from the last width the bandit converged to system-side; rejects decay
+        # it exactly like job-local state. Shared across batch rows on purpose -
+        # the system workload is one distribution; per-job adaptation still wins
+        # inside a request.
+        self._replay_warm = 0
         self.dynamic_draft = dynamic_draft_tokens and self.num_draft_tokens > 0
         self.draft_max_rows = max(0, draft_max_rows or 0)
         self._draft_window_last = None
@@ -313,7 +384,6 @@ class Generator:
         # Chunking/partitioning
         self.max_batch_size = max_batch_size
         self.max_chunk_size = max_chunk_size
-
         # Prompt ingestion alongside generating jobs, see iterate()
         if shared_chunk_size is None:
             shared_chunk_size = (max_chunk_size // 2 + PAGE_SIZE - 1) // PAGE_SIZE * PAGE_SIZE
@@ -328,6 +398,17 @@ class Generator:
         self.prefill_cooldown_left = 0
         self.prefill_rotation = 0
 
+        # VRAM admission gate (see generator/admission.py): headroom over the measured
+        # prompt-tier peak, in 20 MiB granules, demanded before a job may start ingesting
+        # a prompt. Warn once if the device will not report free memory, then gate open.
+        self.admission_margin_granules = max(0, int(DEFAULT_ADMISSION_MARGIN_GRANULES
+                                                   if admission_margin_granules is None
+                                                   else admission_margin_granules))
+        self._admission_warned = False
+        self.admission_starve_limit_skips = max(0, int(DEFAULT_ADMISSION_STARVE_LIMIT_SKIPS
+                                                       if admission_starve_limit_skips is None
+                                                       else admission_starve_limit_skips))
+
         # Job queues
         self.job_serial = 0
         self.pending_jobs = []
@@ -339,9 +420,24 @@ class Generator:
 
         # Rounds that verified a hybrid (long suffix-match) draft
         self.hybrid_rounds = 0
+        self.replay_rounds = 0
+        self.replay_rejects = 0
+        # [GS] chunked-verify16 witnesses: rounds taken by the chunked path, sub-rounds run,
+        # model rows fed and draft tokens accepted across them (policy trace metric)
+        self.chunk_rounds = 0
+        self.chunk_subrounds = 0
+        self.chunk_rows_verified = 0
+        self.chunk_accepted = 0
 
         # Pinned staging buffer for batched token readback in iterate_gen
         self.sample_pinned = None
+        # SD fast-sync: pinned staging for whole draft windows + liveness counter
+        self.sd_fast_pinned = None
+        self.sd_fast_rounds = 0
+        self.sd_fast_diag = 0
+        self.sd_pen_cache = {}
+        self.sd_pen_buf = None
+        self.sd_pen_tail = None  # penalty-tail1: (job, resident committed length)
         self.staging_buffers = {}
         self.stage_arenas = {}
         self.stage_devices = None
@@ -472,7 +568,13 @@ class Generator:
         self.draft_calibrator = None
         self._draft_conf_round = None
         if self.dynamic_draft and self.draft_model is not None:
-            self.draft_calibrator = DraftConfidenceCalibrator(draft_confidence)
+            # bin_width 1.0 (the class default, tuned for unbounded scores) cannot resolve the
+            # drafters' probability-scale confidences in (0,1]: every label lands in ONE bin, so
+            # the threshold only ever takes the values 0 (full windows) or +inf (starve) — the
+            # prose-vs-factual oscillation measured under live serving (57 % vs NO-TELEMETRY).
+            # 0.05 gives 20+ bins over the unit interval; sparse bins are still skipped by
+            # min_count, and the deepseek_v4_mtp:369 len-cap path is scale-independent.
+            self.draft_calibrator = DraftConfidenceCalibrator(draft_confidence, bin_width = 0.05)
 
         # Sparse drafting head over a frequency-selected vocabulary subset (layer-split mode only)
         self.sparse_head = None
@@ -784,7 +886,7 @@ class Generator:
             "Cache tensors were never allocated. Construct the Cache BEFORE calling model.load()"
         owner_serial = getattr(self.cache, "owner_serial", None)
         if owner_serial is not None and owner_serial != getattr(self, "cache_owner_serial", owner_serial):
-            # Superseded: drop every job without touching the cache (the new owner may already have
+            # Superseded: drop every job without touching the cache (the new user may already have
             # reused these pages and state slots) and refuse to run
             self.pending_jobs.clear()
             self.active_jobs.clear()
@@ -795,8 +897,31 @@ class Generator:
         assert self.draft_cache is None or self.draft_cache.initialized, \
             "Draft cache tensors were never allocated. Construct the draft Cache BEFORE calling draft_model.load()"
 
+        # admission refusals counted during this pass, read back by the async
+        # wrapper's back-off (refused_only_idle). Reset here so it describes exactly one
+        # iterate() call; the admitted path never sees a nonzero value with no active jobs.
+        self._pass_refusals = 0
+
+        # p25 admission hint: the frontend notes every incoming HTTP request here because a
+        # request handler can only advance between generator rounds. While a long prefill is
+        # in flight, a 2048-row round (~0.9 s on this class of card) starves the event loop:
+        # a short request arriving mid-prefill waited ~4-5 s just to reach enqueue (measured
+        # live). Shrinking hinted rounds to one page keeps prefill progress but
+        # advances the loop in ~0.1 s steps, so the new request is admitted between chunks.
+        live_shrink = 0
+        has_room = sum(len(j.sequences) for j in self.active_jobs) < self.max_batch_size
+        if getattr(self, "admission_hint", 0) > 0 and has_room:
+            # p25: a hinted request is on its way in - shrink to one page so its handler can
+            # finish event-loop passes while a long prefill is in flight.
+            self.admission_hint -= 1
+            live_shrink = self.max_chunk_size
+            self.max_chunk_size = min(live_shrink, PAGE_SIZE)
         results = []
+        n_active_before = len(self.active_jobs)
         self.iterate_start_jobs(results)
+        if len(self.active_jobs) > n_active_before:
+            # a hinted request arrived and was admitted; stop shrinking
+            self.admission_hint = 0
 
         # Perform one round of prefill. While some active job is already generating, prompt ingestion shares
         # the GPU with it: at most one job with prompt left to ingest runs a pass per iteration, with the
@@ -829,6 +954,9 @@ class Generator:
                 job.prefill(results, chunk_size)
             except Exception as e:
                 self.reap_failed_job(job, e, results)
+
+        if live_shrink:
+            self.max_chunk_size = live_shrink
 
         # Recurrent checkpoints
         if self.recurrent_cache is not None:
@@ -966,7 +1094,7 @@ class Generator:
         else:
             if getattr(self, "_flush_pass", None) is None:
                 self._flush_pass = deque(self._flush_candidates())
-            queued["pages"], queued["more"] = self._queue_pages_to_disk(self._flush_pass, max_pages, consume = True)
+            queued["pages"], queued["more"] = self._queue_pages_to_disk(self._flush_pass, max_pages, consume = True, check_table = True)
             if not queued["more"]:
                 self._flush_pass = None
         rc = self.recurrent_cache
@@ -1026,22 +1154,33 @@ class Generator:
         return not (h in tier or disk.has_page(h) or h in disk.pending_pages)
 
 
-    def _queue_pages_to_disk(self, pages, budget: int | None, consume: bool = False) -> tuple[int, bool]:
+    def _queue_pages_to_disk(self, pages, budget: int | None, consume: bool = False, check_table: bool = False) -> tuple[int, bool]:
         """
         Queue the complete, content-hashed, persistable pages among `pages` that are in VRAM but in neither the
         CPU nor the disk tier, through the CPU tier (its store is the write-through point; the copy to host
         memory goes on the current stream, after the kernels that wrote the page and before any that could
         write it again). Stops after `budget` pages. Returns (pages queued, stopped early). With consume,
         `pages` is a deque and the pages looked at are taken from it, so the next call continues after them.
+        With check_table, a page no longer held by the page table under this very object is skipped: the
+        list was taken at the pass's start and its cache region may have been reused since. A page the disk
+        tier cannot hold without evicting a resident entry is copied to RAM only: the idle flush writes no
+        more than the budget holds.
         """
         tier, pt = self.cpu_page_cache, self.pagetable
         queued = 0
+        disk = self.disk_page_cache
         for page in (pages if not consume else list(pages)):
             if self._page_needs_flush(page):
-                if budget is not None and queued >= budget:
+                if check_table and pt.referenced_pages.get(page.phash) is not page and \
+                        pt.unreferenced_pages.get(page.phash) is not page:
+                    pass
+                elif budget is not None and queued >= budget:
                     return queued, True
-                tier.store(page, pt.access_serial)
-                queued += 1
+                elif not disk.room_for(disk.page_file_size):
+                    tier.store(page, pt.access_serial, persist = False)
+                else:
+                    tier.store(page, pt.access_serial)
+                    queued += 1
             if consume:
                 pages.popleft()
         return queued, False
@@ -1080,6 +1219,46 @@ class Generator:
         self._queue_pages_to_disk(pages, budget)
 
 
+    @torch.inference_mode()
+    def _offer_job_pages_to_disk(self, job, budget: int | None = None) -> int:
+        """
+        Queue a leaving job's complete pages for the disk tier before its VRAM is handed back, and return how
+        many were queued. write_behind offers the pages of ACTIVE jobs on an interval; a job that is cancelled
+        or reaped stops being active in the very call that frees its pages, so its already-prefilled pages would
+        otherwise wait for the idle transition (on_queue_drained) that busy traffic never brings, and be
+        recycled for the next request instead of written down. Measured: six aborted 40k-token
+        ingests left the tier 5 pages, and sustained external load can keep an engine from
+        ever idling.
+
+        The tier skips pages that are incomplete, already stored or still queued (_queue_pages_to_disk), so this
+        costs nothing when write_behind already covered the job. The last two pages before a sequence's position
+        are left out for the same reason write_behind leaves them: speculative decoding can still rewind them and
+        the MTP draft writes a page's last slot a step later. Budget matches write_behind's so a burst of
+        cancellations cannot make the tier wait on the writer.
+        """
+        disk = self.disk_page_cache
+        if disk is None or disk.write_disabled or self.cpu_page_cache is None:
+            return 0
+        if budget is None:
+            budget = self.cpu_page_cache.max_slots // 4 - len(disk.pending_pages)
+            # Never queue more than the tier has free: a store that must steal a busy slot waits for the
+            # writer, and a cancellation runs on the caller's thread rather than the engine's. write_behind
+            # can afford to wait there, a request handler cannot.
+            entries = getattr(self.cpu_page_cache, "entries", None)
+            if entries is not None:
+                budget = min(budget, self.cpu_page_cache.max_slots - len(entries))
+        if budget <= 0:
+            return 0
+        # A sequence's position runs ahead of the devices while prefill chunks are in flight
+        if self.pipeline is not None:
+            self.pipeline.flush()
+        pages = []
+        for seq in job.sequences:
+            if seq.allocated_pages:
+                pages.extend(seq.allocated_pages[:max(0, seq.kv_position // PAGE_SIZE - 2)])
+        queued, _ = self._queue_pages_to_disk(pages, budget)
+        return queued
+
     def _idle_flush_budget(self) -> int:
         """Pages for one idle flush step: half the CPU tier, less the writes still queued"""
         return max(1, self.cpu_page_cache.max_slots // 2 - len(self.disk_page_cache.pending_pages))
@@ -1088,6 +1267,22 @@ class Generator:
     def has_idle_work(self) -> bool:
         """True if the idle flush stopped early and has more pages to queue"""
         return self.disk_page_cache is not None and getattr(self, "_disk_backlog", False)
+
+
+    def refused_only_idle(self) -> bool:
+        """
+        [GS-C-REFUSED] True when the last iterate() pass admitted nothing because every VRAM
+        admission candidate was refused and nothing is active: the queue holds only
+        admission-starved jobs, so the next pass has no forward to run and no warmup to feed.
+
+        The async wrapper backs off to its condition wait instead of driving a full
+        bookkeeping pass (mem_get_info per candidate, fairness holds, governor) every ~1 ms
+        through a refusal storm (1475 refusals in 35 min kept the loop hot
+        with zero token progress). Admitted-path behavior is untouched: any pass with an
+        active job or a fresh admission returns False here (equivalence test).
+        """
+        return (bool(self._pass_refusals) and not self.active_jobs
+                and bool(self.pending_jobs))
 
 
     @torch.inference_mode()
@@ -1275,38 +1470,30 @@ class Generator:
     def iterate_draftmodel_mtp_gen(self, results: list, window: int):
 
         self._draft_conf_round = None
-
-        # A block drafter takes one forward for the whole window and returns all of its columns at once. One
-        # that shares the target's cache writes its block there, at the positions the verification pass
-        # takes: as many as the job's pages are guaranteed to hold past its K/V position, whatever the
-        # window of this round
         block = self.draft_model.caps.get("block_draft", False)
         block_window = self.num_draft_tokens if block else window
 
-        # Get shape of active batch
-        batch_size = 0
-        max_seq_len = 0
-        for job in self.active_jobs:
-            if not job.is_prefill_done(): continue
-            max_seq_len = max(max_seq_len, job.get_max_seq_len() + block_window + 1)
-            batch_size += 1
-        if batch_size == 0:
+        # Glue cut (profiled: 3.48% self): ONE scan of active_jobs feeds all three
+        # passes; previously is_prefill_done() ran three times per job per draft call and
+        # os.environ.get ran per call.
+        ready = [job for job in self.active_jobs if job.is_prefill_done()]
+        if not ready:
             return None
+        max_seq_len = 0
+        for job in ready:
+            max_seq_len = max(max_seq_len, job.get_max_seq_len() + self.num_draft_tokens + 1)
+        batch_size = len(ready)
 
         # Create block index table for batch
         max_pages_batch = (max_seq_len + PAGE_SIZE - 1) // PAGE_SIZE
         # Pinned staging (as iterate_gen), so the uploads are stream-ordered instead of blocking
         # pageable copies; the draft's own buffers, since the target's are still in flight
         max_pages_batch = (max_pages_batch + 15) // 16 * 16
-        block_index = self._staging("draft_block_index", batch_size, max_pages_batch)
-        block_index.zero_()
+        block_index = self._draft_block_table(ready, batch_size, max_pages_batch)
         cache_seqlens = self._staging("draft_cache_seqlens", batch_size)
         batch = 0
-        for job in self.active_jobs:
-            if not job.is_prefill_done(): continue
+        for job in ready:
             for seq in job.sequences:
-                seq_block_index = seq.block_index_tensor[:, :max_pages_batch]
-                block_index[batch:batch+1, :seq_block_index.shape[-1]].copy_(seq_block_index)
                 cache_seqlens[batch] = seq.kv_position
                 batch += 1
 
@@ -1314,8 +1501,7 @@ class Generator:
         input_ids_list = []
         mtp_hidden_list = []
         mtp_aux_list = []
-        for job in self.active_jobs:
-            if not job.is_prefill_done(): continue
+        for job in ready:
             assert len(job.sequences) == 1, "Qwen3.5 MTP drafting does not currently support CFG/multi-sequence jobs"
             if job.mtp_last_hidden is None:
                 # A one-token prompt has no token to prefill before the generation input.
@@ -1340,27 +1526,34 @@ class Generator:
         cal = self.draft_calibrator
         conf_cols = []
         reach = None
-        # The drafted ids stay on the device inside the loop: each step's argmax feeds the next step's
-        # input directly (with the sparse head, together with the token's embedding row, so the embedding
-        # table is never consulted), and the window comes back to pinned memory in one copy at the end
+        # [GS] drop-audit: read sites for `_async_conf` survived, its
+        # definition did not; the definition was restored verbatim from its origin.
+        # [GS] asynccfguard: draft steps chain on-device (batch_ids.copy_(new_ids)); the
+        # per-step conf .cpu() was only the early-stop heuristic and drained the pipeline
+        # every step (top profiled leaf). Async mode: enqueue the full window, collect conf
+        # on device, ONE readback after the loop, trim with the identical reach rule.
+        _async_conf = cal is not None and not self._draft_sync_conf()
+        conf_dev = None
+        conf_steps = 0
         draft_cols = []
         draft_emb = None
         embed_device = self.model.modules[0].device
-        # A drafter without K/V of its own reads the target's cache (and window rings) at the K/V position
-        # of the round; its query position stays at the last accepted token for every step, as the
-        # reference implementation drafts
+        # A drafter without K/V of its own reads the target's cache at the K/V position of the
+        # round, held constant across the window, while its query position stays at the last
+        # accepted token for every step
         target_kv = self.draft_model.caps.get("draft_uses_target_cache", False)
         if target_kv:
             kv_seqlens = cache_seqlens.clone()
-            # Behind an image with three-axis positions, a row's position is its K/V slot plus the job's offset
+            # Behind an image with three-axis positions, a row's position is its K/V slot plus
+            # the job's offset
             kv_positions = kv_seqlens
             if "mrope" in self.model.caps:
-                offsets = [job.alt_rope_offset for job in self.active_jobs if job.is_prefill_done()]
+                offsets = [job.alt_rope_offset for job in ready]
                 if any(offsets):
                     kv_positions = kv_seqlens + torch.tensor(offsets, dtype = kv_seqlens.dtype)
-            target_states = [job.recurrent_state.target for job in self.active_jobs if job.is_prefill_done()] \
+            target_states = [job.recurrent_state.target for job in ready] \
                 if self.target_recurrent else None
-        for idx in range(1 if block else window):
+        for idx in range(window):
             params = {
                 "target_hidden": temp_hidden,
                 "target_aux": temp_aux,
@@ -1388,8 +1581,10 @@ class Generator:
             new_ids = self.draft_model.sample_from_state(batch_state, params)
             draft_cols.append(new_ids)
             draft_emb = params.get("draft_embedding")
-            # Without a row from the sparse head, the next step looks the token up in the embedding table,
-            # which wants the ids on its own device (a host round trip for a CPU-resident table, as before)
+            # The drafted ids chain on-device: each step's argmax is the next step's input
+            # directly, or, without a sparse-head embedding row handed through params, the
+            # next step looks the token up in the embedding table, which wants the ids on its
+            # own device
             batch_ids = new_ids if draft_emb is not None else to_device(new_ids, embed_device)
             cache_seqlens += 1
             # Drafters that re-project their state for the next step hand it back through params
@@ -1411,13 +1606,35 @@ class Generator:
                         return None
                 break
             if cal is not None and draft_conf is not None:
-                c = draft_conf.float().cpu()
-                conf_cols.append(c)
-                est = [cal.estimate(v) for v in c.view(-1).tolist()]
+                if _async_conf:
+                    if conf_dev is None:
+                        conf_dev = torch.empty((batch_size, window), dtype = torch.float,
+                                               device = draft_conf.device)
+                    conf_dev[:batch_size, idx] = draft_conf.view(-1)[:batch_size]
+                    conf_steps = idx + 1
+                else:
+                    c = draft_conf.float().cpu()
+                    conf_cols.append(c)
+                    est = [cal.estimate(v) for v in c.view(-1).tolist()]
+                    reach = est if reach is None else [r * e for r, e in zip(reach, est)]
+                    if idx + 1 < window and max(reach) < cal.confidence:
+                        window = idx + 1
+                        break
+        if _async_conf and conf_dev is not None and conf_steps == window:
+            c_all = conf_dev[:, :window].float().cpu()   # ONE readback for the whole round
+            reach = None
+            for i in range(window):
+                est = [cal.estimate(v) for v in c_all[:, i].tolist()]
                 reach = est if reach is None else [r * e for r, e in zip(reach, est)]
-                if idx + 1 < window and max(reach) < cal.confidence:
-                    window = idx + 1
+                if i + 1 < window and max(reach) < cal.confidence:
+                    window = i + 1
                     break
+            conf_cols = [c_all[:, i:i+1] for i in range(window)]
+        elif _async_conf and conf_dev is not None and conf_steps > 0:
+            # a step exported no conf: keep the full window untrimmed (legacy semantics:
+            # early-stop evaluation simply stopped happening), publish only real columns
+            c_all = conf_dev[:, :conf_steps].float().cpu()
+            conf_cols = [c_all[:, i:i+1] for i in range(conf_steps)]
         self.draft_ids_pinned[:batch_size, :window].copy_(torch.cat(draft_cols, dim = 1)[:, :window])
 
         if conf_cols and len(conf_cols) == window:
@@ -1581,12 +1798,30 @@ class Generator:
 
 
     def recurrent_state_from_stashed(self, stashed: dict, position: int) -> PairedState:
-        """The pair restored from a checkpoint stash (PairedState.stash) at `position`"""
+        """The pair restored from a checkpoint stash (PairedState.stash) at `position`.
+        Returns None when the checkpoint is stale (written by a different recurrent-layer
+        registry): the caller falls back to a fresh state, whose position trails the K/V
+        position, so prefill replays the gap — a cache miss, not an aborted request."""
         target = draft = None
         try:
             target = self.cache.new_from_stashed(stashed["target"], position) if self.target_recurrent else None
             draft = self.draft_cache.new_from_stashed(stashed["draft"], position) if self.draft_recurrent else None
             return PairedState(target, draft)
+        except CheckpointStale as stale:
+            print(f" !! recurrent checkpoint at position {position} dropped as stale: {stale}")
+            return None
+        except KeyError as err:
+            # [MTP-DESYNC] KeyError(6,0) referee-abort family: a stash dict keyed by a
+            # DIFFERENT registry (the "target"/"draft" half missing, or an unstash loop
+            # asking for a layer id the blob never carried). Same contract as a stale
+            # checkpoint: drop it, free whatever got built, fall back to a fresh-state
+            # replay (prefill re-runs the gap) instead of aborting the request.
+            print(f" !! recurrent checkpoint at position {position} dropped: stash missing entry {err!r}; replaying from fresh state")
+            if draft is not None:
+                draft.free()
+            if target is not None:
+                target.free()
+            return None
         except BaseException:
             if draft is not None:
                 draft.free()
@@ -1630,36 +1865,77 @@ class Generator:
             return draft_tokens
         rows = []
         fire = False
+        widths = []
+        R = self.replay_max_tokens
         for i, job in enumerate(jobs):
             short = draft_tokens[i : i + 1] if draft_tokens is not None else None
-            long, matched = job.get_hybrid_draft(H)
-            # A qualifying row: a match of at least H tokens, H tokens following it, and no disagreement with
+            # Per-row bandit width: only rows whose copy gate is open aim past H; the
+            # continuation is periodic-tiled by get_hybrid_draft when the match lags.
+            w = H
+            # Hysteresis: once the hazard bandit has promoted the aim (cap > H), the gate
+            # stays open while cap > H even through a reject; cap decay is the hazard
+            # memory, so a true hazard still walks the width back to H. Without this, a
+            # single mid-window reject closes the gate and pure-copy regimes burn 10-20
+            # narrow recovery rounds per divergence point (measured: 142 ok=0 narrow
+            # rounds vs 44 ok=1 in repro2-R32 ingest).
+            if R > H and (getattr(job, "replay_streak", 0) >= self.replay_gate_rounds or
+                          (_REPLAY_HYST and _REPLAY_OPT and getattr(job, "replay_cap", 0) > H)):
+                if _REPLAY_OPT:
+                    # Anchor-chunk: the suffix match anchors the copy; the WHOLE
+                    # continuation past the anchor is the draft. Verification runs to
+                    # the first failed token; hazard memory (replay_cap) halves the
+                    # aim on a mid-draft reject and restores R on a full accept.
+                    w = min(R, max(H, getattr(job, "replay_cap", R)))
+                else:
+                    w = min(R, max(H, getattr(job, "replay_width",
+                                              getattr(self, "_replay_warm", 0) or H)))
+            long, matched = job.get_hybrid_draft(w)
+            # A qualifying row: a match of at least w tokens, w tokens following it, and no disagreement with
             # the regular drafter over the positions it covers
-            ok = matched >= H and long.shape[-1] == H
+            ok = (matched >= H if _REPLAY_OPT else matched >= w) and long.shape[-1] == w
             if ok and short is not None and short.shape[-1] and not torch.equal(long[:, :short.shape[-1]], short):
                 ok = False
             fire = fire or ok
             rows.append((ok, short, long))
+            widths.append(w if ok else H)
+            if _REPLAY_DEBUG and R > 0:
+                print(f"REPLAYDBG gate R={R} H={H} streak={getattr(job, 'replay_streak', 0)} "
+                      f"w={widths[-1]} ok={int(ok)} matched={matched}", flush = True)
         if not fire:
             return draft_tokens
 
-        out = torch.empty((len(jobs), H), dtype = torch.long)
+        # Rectangular pass: the widest fired row sets the round width; fired rows narrower
+        # than W, and every unfired row, pad with last-token repeats that verification
+        # rejects at the first mismatch (lossless).
+        W = max(widths)
+        out = torch.empty((len(jobs), W), dtype = torch.long)
+        replay_row = False
         for i, (ok, short, long) in enumerate(rows):
+            job = jobs[i]
             if ok:
-                out[i] = long[0]
+                wi = widths[i]
+                out[i, :wi] = long[0, :wi]
+                if wi < W:
+                    out[i, wi:] = long[0, wi - 1]
+                job._replay_pending = wi
+                if wi > H:
+                    replay_row = True
                 continue
+            job._replay_pending = None
             parts = []
             if short is not None and short.shape[-1]:
                 parts.append(short[0])
             if long.shape[-1]:
                 parts.append(long[0])
             fill = torch.cat(parts) if parts else jobs[i].sequences[0].sequence_ids.torch()[0, -1:]
-            fill = fill[:H]
+            fill = fill[:W]
             out[i, : fill.shape[-1]] = fill
             out[i, fill.shape[-1] :] = fill[-1]
         # The regular drafter's confidence record no longer describes the verified window
         self._draft_conf_round = None
         self.hybrid_rounds += 1
+        if replay_row:
+            self.replay_rounds += 1
         return out
 
 
@@ -1679,6 +1955,14 @@ class Generator:
                 sh.observe(seq.sequence_ids.torch_slice(len(seq.sequence_ids) - n, None), 1.0)
         sh.maintain()
 
+
+    def _draft_sync_conf(self):
+        """EXL3_DRAFT_SYNC_CONF escape hatch, read once per generator instead of per draft
+        call (profiled glue). Env is fixed for a process lifetime; first read wins."""
+        got = getattr(self, "_draft_sync_conf_cached", None)
+        if got is None:
+            got = self._draft_sync_conf_cached = os.environ.get("EXL3_DRAFT_SYNC_CONF", "0") == "1"
+        return got
 
     def _staging(self, name, rows: int, width: int | None = None, dtype = torch.int32):
         """
@@ -1753,6 +2037,448 @@ class Generator:
         params["dev_cache"] = dev_cache
 
 
+    def _draft_block_table(self, ready, batch_size: int, max_pages_batch: int):
+        """
+        [GS] bi-cache: assemble the MTP draft batch block-index table, reusing the previous
+        assembly when nothing it depends on changed. A sequence's page-table row only changes
+        when the sequence crosses a PAGE_SIZE boundary (the allocator writes the new page id
+        into block_index_tensor at the crossing index) or its backing tensor is reallocated,
+        so the assembled table only changes with membership, row storage, table width or a
+        crossing. The old code zero_()'d and re-copied the whole (batch × ctx/256) table on
+        every draft call (profiled under live serving). The staging buffer
+        is persistent per (name, width) and only this MTP path writes it — mtp_draft is fixed
+        at init, so iterate_draftmodel_gen never shares the key on this instance — hence the
+        buffer content equals the last assembly and signature equality is exactly validity.
+        """
+        block_index = self._staging("draft_block_index", batch_size, max_pages_batch)
+        sig = (batch_size, max_pages_batch,
+               tuple((id(seq), seq.block_index_tensor.data_ptr(),
+                      seq.block_index_tensor.shape[-1], seq.kv_position // PAGE_SIZE)
+                     for job in ready for seq in job.sequences))
+        if sig != getattr(self, "_bi_sig", None):
+            block_index.zero_()
+            batch = 0
+            for job in ready:
+                for seq in job.sequences:
+                    seq_block_index = seq.block_index_tensor[:, :max_pages_batch]
+                    block_index[batch:batch+1, :seq_block_index.shape[-1]].copy_(seq_block_index)
+                    batch += 1
+            self._bi_sig = sig
+        return block_index
+
+
+    def _iterate_gen_chunked(self, results: list, draft_tokens: torch.Tensor):
+        # [GS] chunked-verify16: run a wide verify round (draft width + 1 > _CHUNK_VERIFY_CAP)
+        # as sequential sub-rounds of exactly _CHUNK_VERIFY_CAP tokens inside ONE pass, so a
+        # rejecting row stops paying the model for columns verification would only reject
+        # (see the _CHUNK_VERIFY_CAP comment for the measured justification; no attention-tier
+        # claim). Sub-round k feeds
+        # [lead, draft columns 16k..16k+14]; its last logit row verifies column 16k+15, which is
+        # the next sub-round's lead token when accepted (the sub-round boundary is an ordinary
+        # draft comparison at position 15, so no separate boundary logic exists). The final
+        # sub-round pads its draft columns with repeats of the row's last draft token (the same
+        # lossless filler convention as the rectangular pass, which rejects them at the first
+        # mismatch) and its bonus row ends the round. A rejecting row rolls back only the rows it
+        # wrote in the current sub-round; done rows keep feeding their columns so the batch stays
+        # rectangular, and their unaccepted rows roll back the FULL window again every sub-round
+        # (chunked-verify16b: they staged pending + cap-1 filler columns and committed none;
+        # K/V writes are idempotent at the same position). Round-level counters, the replay bandit and the
+        # draft-cache tails run once at round end over the concatenated sub-round layout, where
+        # the single-pass formulas hold unchanged: concatenating [lead_k | 15 columns] over k
+        # reproduces the single-pass [lead | W columns] id layout column-for-column.
+        cap = _CHUNK_VERIFY_CAP
+        per_win = cap - 1
+        W = draft_tokens.shape[-1]
+        nwin = -(-W // per_win)
+
+        jobs = [job for job in self.active_jobs if job.is_prefill_done()]
+        if not jobs:
+            return
+        batch_states = [job.recurrent_state.target for job in jobs] if self.target_recurrent else None
+        accepted_drafts = [0] * len(jobs)
+        row_done = [False] * len(jobs)
+        completed_jobs = []
+        requeuing_jobs = []
+        accepted_lengths = []
+        rewound_jobs = set()
+        win_ids = []
+        win_hidden = []
+        round_cache_seqlens = None
+        last_block_index = None
+        logit_mapping = None
+        windows_run = 0
+        self.chunk_rounds += 1
+
+        def reject_window(job_, j_, i_, full=False):
+            # Roll back this sub-round's rows past the accepted prefix: the recurrent state
+            # through the engine's own rewind (which rebuilds the prefix state by replaying
+            # the staged inputs, gated_delta_net._rewind_layers), the pages through the same
+            # kv_position rollback loop the single-pass reject_remainder uses. rewind(0) is a
+            # commit (same semantics as the rejected == 0 normalization in iterate_gen).
+            # full=True (chunked-verify16b): a row that finished in an EARLIER sub-round still
+            # staged a whole window here (its pending token + cap-1 filler columns) and
+            # committed nothing, so the rollback must release all cap rows; releasing cap-1
+            # left page.kv_position and the recurrent state one token ahead of seq.kv_position
+            # per extra sub-round, and the next round's get_input_ids_list(add_to_cache=True)
+            # spun forever with tokens_page = 0 once the pending token sat on the drained
+            # page slot (job.py:401-406 livelock).
+            num_rejected = cap if full else cap - 1 - i_
+            if batch_states is not None:
+                batch_states[j_].rewind(num_rejected)
+            if num_rejected == 0:
+                return 0
+            for seq_ in job_.sequences:
+                r = num_rejected
+                while r:
+                    pos = seq_.kv_position + r
+                    page = seq_.allocated_pages[(pos - 1) // PAGE_SIZE]
+                    rp = min(page.kv_position, r)
+                    page.kv_position -= rp
+                    r -= rp
+            return num_rejected
+
+        for win in range(nwin):
+            c = win * cap
+            dhi = min(c + per_win, W)
+            rows = sum(len(job.sequences) for job in jobs)
+            max_seq_len = 0
+            for job in jobs:
+                max_seq_len = max(max_seq_len, job.get_max_seq_len() + cap)
+            max_pages_batch = (max_seq_len + PAGE_SIZE - 1) // PAGE_SIZE
+            max_pages_batch = (max_pages_batch + 15) // 16 * 16
+            block_index = self._staging("block_index", rows, max_pages_batch)
+            block_index.zero_()
+            cache_seqlens = self._staging("cache_seqlens", rows)
+            batch = 0
+            use_offsets = "mrope" in self.model.caps
+            positions = self._staging("positions", rows) if use_offsets else None
+            for job in jobs:
+                for seq in job.sequences:
+                    seq_block_index = seq.block_index_tensor[:, :max_pages_batch]
+                    block_index[batch:batch+1, :seq_block_index.shape[-1]].copy_(seq_block_index)
+                    cache_seqlens[batch] = seq.kv_position
+                    if use_offsets:
+                        positions[batch] = seq.kv_position + job.alt_rope_offset
+                    batch += 1
+            if win == 0:
+                round_cache_seqlens = cache_seqlens.clone()
+            last_block_index = block_index
+
+            # Sub-round ids: [lead, 15 draft columns], the final sub-round's missing columns
+            # padded with a repeat of its last real column
+            input_ids_list = []
+            logit_mapping = []
+            for job in jobs:
+                logit_mapping.append(len(input_ids_list))
+                if job.time_first_token is None:
+                    cuda_sync_active()
+                    job.time_first_token = time.time()
+                dw = draft_tokens[:, c:dhi]
+                if dw.shape[-1] < per_win:
+                    dw = torch.cat((dw, draft_tokens[:, dhi - 1:dhi].expand(-1, per_win - dw.shape[-1])), dim = -1)
+                input_ids_list += job.get_input_ids_list(dw, len(input_ids_list), add_to_cache = True)
+            logit_mapping.append(len(input_ids_list))
+            batch_ids = torch.cat(input_ids_list, dim = 0)
+
+            for j, job in enumerate(jobs):
+                if row_done[j] or job.new_tokens < 0: continue
+                for f in job.filters:
+                    if not f.is_active: continue
+                    if f.use_background_worker():
+                        job.filter_futures.append(self.filter_pool.submit(f.get_next_logit_mask))
+                    else:
+                        job.filter_futures.append(None)
+
+            params = {
+                "attn_mode": "flash_attn",
+                "block_table": block_index,
+                "cache": self.cache,
+                "cache_seqlens": cache_seqlens,
+                "recurrent_states": batch_states,
+                "indexed_embeddings": [],
+                "positions": positions,
+                "recurrent_history": True,
+                "pinned_staging": True,
+            }
+            batch_logits = self.model.forward(input_ids = batch_ids, params = params)
+            p_export_states = params.get("export_states")
+            params = None
+
+            for job in jobs:
+                job.prepare_logit_mask()
+                job.prepare_sampling_past_ids()
+
+            for j, job in enumerate(jobs):
+                a, b = logit_mapping[j], logit_mapping[j + 1]
+                if a == b:
+                    continue
+                if row_done[j]:
+                    # [GS] chunked-verify16b: full-window rollback (see reject_window)
+                    reject_window(job, j, 0, full = True)
+                    continue
+                job_logits = batch_logits[a:b, :, :]
+                for i in range(cap):
+                    token_logits = job_logits[:, i:i + 1, :]
+                    next_token, next_k_tokens, next_k_probs, next_prob = job.receive_logits(token_logits)
+                    eos, sampled_token, rq = job.receive_sample(
+                        token_logits,
+                        next_token,
+                        next_k_tokens,
+                        next_k_probs,
+                        next_prob,
+                        results,
+                    )
+
+                    if len(job.sequences) == 1 and rq:
+                        reject_window(job, j, i)
+                        requeuing_jobs.append(job)
+                        row_done[j] = True
+                        break
+                    if eos:
+                        reject_window(job, j, i)
+                        completed_jobs.append(job)
+                        row_done[j] = True
+                        break
+                    if job.checkpoint_rewound:
+                        # The banned-string rewind already reset pages and state; the rest of
+                        # the sub-round extends a sequence that no longer exists (single-pass
+                        # abandons the window the same way)
+                        job.checkpoint_rewound = False
+                        rewound_jobs.add(id(job))
+                        row_done[j] = True
+                        break
+
+                    col = c + i
+                    if col >= W:
+                        # Bonus row after the round's last real draft column: the sampled token
+                        # leads the NEXT round; roll back the padded rows written after it
+                        reject_window(job, j, i)
+                        row_done[j] = True
+                        break
+
+                    cp_boundary = batch_states is not None and job.is_checkpoint_boundary()
+                    mismatch = draft_tokens[j, col].item() != sampled_token.item()
+                    if mismatch or cp_boundary:
+                        reject_window(job, j, i)
+                        row_done[j] = True
+                        break
+
+                    job.accepted_draft_tokens += 1
+                    accepted_drafts[j] += 1
+                    for f in job.filters:
+                        if not f.is_active: continue
+                        if f.use_background_worker():
+                            job.filter_futures.append(self.filter_pool.submit(f.get_next_logit_mask))
+                            job.logit_masks.append(None)
+                        else:
+                            job.logit_masks.append(f.get_next_logit_mask())
+                            job.filter_futures.append(None)
+                    job.prepare_logit_mask()
+                    job.prepare_sampling_past_ids()
+                    if i == cap - 1:
+                        # Whole sub-round accepted: commit its recurrent advance
+                        if batch_states is not None:
+                            batch_states[j].rewind(0)
+
+            win_ids.append(batch_ids)
+            win_hidden.append(p_export_states)
+            windows_run += 1
+            self.chunk_rows_verified += batch_ids.shape[0] * batch_ids.shape[1]
+            if all(row_done):
+                break
+
+        self.chunk_subrounds += windows_run
+
+        # Round-level accounting, once, over the concatenated sub-round layout
+        total_acc = 0
+        for j, job in enumerate(jobs):
+            a, b = logit_mapping[j], logit_mapping[j + 1]
+            if a == b:
+                continue
+            acc = accepted_drafts[j]
+            total_acc += acc
+            rej = W - acc
+            if rej > 0:
+                job.rejected_draft_tokens += rej
+            accepted_lengths.append(1 + acc)
+            if job._depth_rec is not None:
+                _dt.record(job._depth_rec, W, acc)
+            if self.record_draft_stats:
+                job.draft_stats.append((job.new_tokens, W, acc))
+            pend = getattr(job, "_replay_pending", None)
+            if pend is not None:
+                # Hazard-adaptive width bandit, same transitions as the single-pass path
+                # (accepted drafts of the whole round take the place of one window's count)
+                job._replay_pending = None
+                if acc >= pend:
+                    job.replay_streak = getattr(job, "replay_streak", 0) + 1
+                    job.replay_width = min(self.replay_max_tokens,
+                                           max(pend * 2, self.hybrid_draft_tokens))
+                    self._replay_warm = job.replay_width
+                    job.replay_cap = min(self.replay_max_tokens,
+                                         max(getattr(job, "replay_cap", self.hybrid_draft_tokens) * 4,
+                                             pend * 2))
+                else:
+                    if pend > self.hybrid_draft_tokens:
+                        self.replay_rejects += 1
+                    job.replay_streak = 0
+                    job.replay_width = max(self.hybrid_draft_tokens, pend // 2)
+                    self._replay_warm = job.replay_width
+                    if acc < pend // 4:
+                        job.replay_cap = max(self.hybrid_draft_tokens, pend // 2)
+                    else:
+                        job.replay_cap = max(self.hybrid_draft_tokens, pend)
+        self.chunk_accepted += total_acc
+
+        # Draft-confidence calibration, identical to the single-pass tail (hybrid rounds
+        # null _draft_conf_round upstream, so replay rounds skip it)
+        if self.draft_calibrator is not None and self._draft_conf_round is not None:
+            st = self._draft_conf_round
+            self._draft_conf_round = None
+            cal = self.draft_calibrator
+            row = 0
+            for job, a_idx, b_idx in zip(self.active_jobs, logit_mapping[:-1], logit_mapping[1:]):
+                if a_idx == b_idx: continue
+                accepted_length = accepted_lengths[row]
+                conf = st["conf"][row]
+                ids_full = st["ids"][row]
+                row += 1
+                if id(job) in rewound_jobs:
+                    continue
+                aa = accepted_length - 1
+                for i in range(aa):
+                    cal.add_label(conf[i].item(), True)
+                if aa < conf.shape[-1]:
+                    seq = job.sequences[0]
+                    n = len(seq.sequence_ids)
+                    tail = seq.sequence_ids.torch_slice(n - 1, n).item()
+                    cal.add_label(conf[aa].item(), ids_full[aa].item() == tail)
+            cal.decay_step()
+
+        # Settle a recurrent drafter's speculative pass, same as the single-pass tail
+        if self.draft_recurrent:
+            accepted_idx = 0
+            for job, a_idx, b_idx in zip(self.active_jobs, logit_mapping[:-1], logit_mapping[1:]):
+                if a_idx == b_idx:
+                    continue
+                ad = accepted_lengths[accepted_idx] - 1
+                accepted_idx += 1
+                if id(job) in rewound_jobs or job.recurrent_state is None:
+                    continue
+                ds = job.recurrent_state.draft
+                ds.rewind(max(0, ds.last_history - ad))
+
+        # Draft-cache tails: concatenating the sub-round ids/export states reproduces the
+        # single-pass column layout, so the DFlash/MTP update formulas apply unchanged. The
+        # block table is the last sub-round's (a superset of the pages the accepted prefix
+        # uses); cache_seqlens is the round-start clone (the prefix's positions).
+        if self.draft_model is not None and win_ids:
+            batch_ids_cat = torch.cat(win_ids, dim = 1) if len(win_ids) > 1 else win_ids[0]
+            p_export_states = None
+            if win_hidden[0] is not None and all(h is not None for h in win_hidden):
+                # Each sub-round exports a TAP LIST (params["export_states"]); the concatenated
+                # column layout is per-tap, so concat tap-wise across sub-rounds and keep the
+                # list structure — update_kv_from_target asserts len(target_hidden) == n_taps
+                # (inkling2_mtp.py:257). A flat torch.cat over the list-of-lists raises
+                # "expected Tensor as element 0" — this glue line never ran green before
+                # tests/generator/test_chunked_verify.py::test_missing_export_states... proved
+                # both halves dead.
+                if len(win_hidden) > 1:
+                    p_export_states = [torch.cat([w[i] for w in win_hidden], dim = 1)
+                                       for i in range(len(win_hidden[0]))]
+                else:
+                    p_export_states = win_hidden[0]
+            block_index = last_block_index
+            p_cache_seqlens = round_cache_seqlens
+            if self.dflash_draft and p_export_states is not None:
+                # Same degradation the mtp branch below already honors: when a sub-round's
+                # forward exported no hidden states, win_hidden forces p_export_states None
+                # (glue rule :2171) and the drafter's ring keeps last round's context —
+                # skipping the update. Ungated, update_kv_from_target sliced None at
+                # inkling2_mtp.py:254 and aborted every chunked round (lane 2026-11-27
+                # 02:38, TypeError 'NoneType' object is not iterable ×46).
+                update_params = {
+                    "block_table": block_index,
+                    "cache_seqlens": p_cache_seqlens,
+                }
+                lengths = accepted_lengths
+                if self.draft_recurrent:
+                    drafting = [job for job, a, b in zip(self.active_jobs, logit_mapping[:-1], logit_mapping[1:]) if a != b]
+                    update_params["recurrent_states"] = [job.recurrent_state.draft for job in drafting]
+                    lengths = [0 if id(job) in rewound_jobs or job.recurrent_state is None else n
+                               for job, n in zip(drafting, accepted_lengths)]
+                    # [MTP-DESYNC] same reconcile as the single-pass tail: close a lag of at
+                    # most one page between the draft state and the cloned round-start
+                    # positions before plan_state_rows judges the geometry
+                    gap_positions = p_cache_seqlens.tolist()
+                    for j, rs in enumerate(update_params["recurrent_states"]):
+                        if lengths[j] <= 0 or rs is None or rs.exported:
+                            continue
+                        target_pos = gap_positions[j]
+                        if 0 < target_pos - rs.position <= PAGE_SIZE:
+                            rs.position = target_pos
+                self.draft_model.update_kv_from_target(
+                    target_hidden = p_export_states,
+                    cache = self.draft_cache,
+                    lengths = lengths,
+                    params = update_params,
+                )
+            if self.mtp_draft and p_export_states is not None:
+                target_hidden = p_export_states[-1]
+                accepted_idx = 0
+                for job, a_idx, b_idx in zip(self.active_jobs, logit_mapping[:-1], logit_mapping[1:]):
+                    if a_idx == b_idx:
+                        continue
+                    accepted_length = accepted_lengths[accepted_idx]
+                    accepted_idx += 1
+                    if id(job) in rewound_jobs:
+                        continue
+                    if accepted_length > 1:
+                        self.draft_model.prefill(
+                            batch_ids_cat[a_idx:b_idx, 1:accepted_length],
+                            {
+                                "attn_mode": "flash_attn",
+                                "block_table": block_index[a_idx:b_idx],
+                                "cache": self.draft_cache,
+                                "cache_seqlens": p_cache_seqlens[a_idx:b_idx] + 1,
+                                "target_hidden": target_hidden[a_idx:b_idx, :accepted_length - 1, :],
+                            },
+                        )
+                    job.mtp_last_hidden = target_hidden[
+                        a_idx:b_idx, accepted_length - 1:accepted_length, :
+                    ].clone()
+
+        # Release pages for completed and requeued jobs, same as the single-pass tail
+        num_jobs = self.num_remaining_jobs()
+        for job in completed_jobs + requeuing_jobs:
+            if job in requeuing_jobs and self.recurrent_cache is not None:
+                job.maybe_stash_recurrent(self.recurrent_cache, PAGE_SIZE)
+            job.deallocate_pages()
+            self.active_jobs.remove(job)
+        for job in requeuing_jobs:
+            rq_job = job.prepare_for_requeue()
+            self.pending_jobs.insert(0, rq_job)
+        if num_jobs and not self.num_remaining_jobs():
+            self.on_queue_drained()
+
+        # Warm the embedding lookups the next forward will consume
+        nxt = []
+        for job in jobs:
+            if job in completed_jobs or job in requeuing_jobs:
+                continue
+            for seq in job.sequences:
+                nxt.append(seq.sequence_ids.torch()[0, -1].item())
+        if nxt:
+            self.model.prefetch_tokens(nxt)
+
+        # Chunked-verify trace witness: first three rounds, then every 256th
+        self._chunk_witness = getattr(self, "_chunk_witness", 0) + 1
+        if self._chunk_witness <= 3 or self._chunk_witness % 256 == 0:
+            logger.debug(f"[CHUNK16] rounds={self.chunk_rounds} sub_rounds={windows_run} W={W} "
+                         f"rows_verified={self.chunk_rows_verified} accepted={total_acc} "
+                         f"rejected={sum(max(0, W - a) for a in accepted_drafts)}")
+
+
     def _sync_verify_pass(self, device):
         """Wait for the queued pass's sampled tokens. Ahead of the wait, while the GPU still runs the pass: the CPU MoE
         workers' hot polling moves from the main model to the MTP head, and the promote-on-miss decide runs (its
@@ -1761,12 +2487,29 @@ class Generator:
         if self.mtp_draft:
             set_moe_cpu_hot(config, text = False, draft = False)
         promote_tick(config.infer_params)
-        torch.cuda.current_stream(device).synchronize()
+        # event-gated verify wait: record an event on the compute stream (the sampled
+        # tokens are staged into pinned buffers by copies queued before this point) and wait on the
+        # event instead of stream-wide drain. Same completion point for everything the verify reads,
+        # but work queued after the record - e.g. the candidate prefetch below - no longer extends
+        # the wait, which is what lets the CPU walk run while the GPU warms the next round.
+        ev = torch.cuda.Event()
+        ev.record(torch.cuda.current_stream(device))
+        ev.synchronize()
         if self.mtp_draft:
             set_moe_cpu_hot(config, text = False, draft = True)
 
 
     def iterate_gen(self, results: list, draft_tokens: torch.Tensor | None = None):
+
+        # [GS] chunked-verify16: rounds wider than the BC-graph coverage iterate as ≤16-token
+        # sub-rounds in one pass (see _iterate_gen_chunked); multimodal embedding inputs keep
+        # the single-pass path (its indexed_embeddings plumbing is not duplicated here).
+        if (
+            draft_tokens is not None and draft_tokens.shape[-1] + 1 > _CHUNK_VERIFY_CAP
+            and not any(job.embeddings for job in self.active_jobs)
+        ):
+            self._iterate_gen_chunked(results, draft_tokens)
+            return
 
         # Get shape of active batch
         # Only jobs that have finished prefill can participate in token generation. The maximum sequence length
@@ -1824,6 +2567,7 @@ class Generator:
             rows += len(job.sequences)
             batch_jobs.append(job)
             active_embeddings += job.embeddings
+        ids_staged = False
         logit_mapping.append(rows)
 
         if decode_rows:
@@ -1837,6 +2581,7 @@ class Generator:
                     page.kv_position += 1
                     page.can_revert = False
             batch_ids = self._staging("batch_ids", rows, 1, torch.long)
+            ids_staged = True
         else:
             batch_ids = None
         ext.generator_stage_decode(
@@ -1850,6 +2595,7 @@ class Generator:
             if all(ids.shape[-1] == ids_width for ids in input_ids_list):
                 ids_staging = self._staging("batch_ids", len(input_ids_list), ids_width, torch.long)
                 batch_ids = torch.cat(input_ids_list, dim = 0, out = ids_staging)
+                ids_staged = True
             else:
                 batch_ids = torch.cat(input_ids_list, dim = 0)
 
@@ -1886,13 +2632,93 @@ class Generator:
         }
         self._upload_arena(arena, batch_size, max_pages_batch, use_offsets, params)
         if self.prev_ids:
+            # [GS] drop-audit (merge b7a355c776a8): upstream collected seq_kvp in the row loop
+            # the fork arena path replaced; the prev_ids call survived without it. Rebuild in
+            # the same order as the flattened seqs it zips with.
+            seq_kvp = [seq.kv_position for job in batch_jobs for seq in job.sequences]
             params["prev_ids"] = prev_ids([seq for job in batch_jobs for seq in job.sequences], seq_kvp, self.prev_ids)
         if self.draft_model:
             params.update(self.draft_model.draft_verifier_params)
-        batch_logits = self.model.forward(
-            input_ids = batch_ids,
-            params = params,
-        )
+        # fwd-graph: replay the steady-state decode forward (fwd_graph.py). Eligible:
+        # uniform-width staged ids, no indexed embeddings. K/V writes are idempotent at
+        # the same positions; the two warmup executions' recurrent advances are undone
+        # with the engine's own rewind primitive (same semantics as reject_remainder).
+        fwd_graph = getattr(self, "_fwd_graph", None)
+        if fwd_graph is None:
+            from exllamav3.generator.fwd_graph import ForwardGraphRunner
+            fwd_graph = self._fwd_graph = ForwardGraphRunner()
+        # Models with graph-managed internal state (MoE tiers, GDN histpool) stay
+        # eager: under an outer capture the fused run_bszN tier declines its own
+        # graph and the eager fallback tiers mix host syncs (expert_count.tolist())
+        # with dynamic-shape ops (nonzero) whose replay semantics are unfenced;
+        # GDN histpool launches its own captured graphs and alternates slots on
+        # host-side logic (gated_delta_net.h:196,202) that capture would freeze.
+        # Exclude by module scan (covers qwen4_exp, whose moe_cpu_hosts never
+        # populates) once per generator.
+        if not hasattr(self, "_fwd_unsafe"):
+            from exllamav3.generator import fwd_graph as _fg_scan
+            # The rule and its reasons moved to fwd_graph.first_unsafe_module so the
+            # eligibility test has one home and one fence; the served hybrid
+            # path (InklingAttention) is in that set, so it degrades at boot instead of
+            # losing the first captured round.
+            self._fwd_unsafe = _fg_scan.first_unsafe_module(self.model.fwd_modules)
+            if self._fwd_unsafe is not None and self._fwd_graph.enabled:
+                logger.info(f"[GS] whole-forward graph not eligible: model carries graph-managed "
+                            f"state ({type(self._fwd_unsafe).__name__}); decode runs eager by design")
+        if (fwd_graph.enabled and fwd_graph.disabled_reason is None
+                and ids_staged and not active_embeddings
+                and self._fwd_unsafe is None):
+            # The CPU embedding's host-side gather cannot be replayed, so the generator
+            # re-runs it eagerly every round: it refills the module's reused pinned
+            # staging buffer (stable address, keyed by shape), which is the graph's
+            # recorded H2D source. Without this, replays re-feed the capture round's
+            # embeddings.
+            if not hasattr(self, "_fwd_emb"):
+                from exllamav3.modules.embedding import Embedding
+                self._fwd_emb = next(
+                    ((m, i) for m, i, _ in self.model.fwd_modules
+                     if isinstance(m, Embedding)), None,
+                )
+            emb_pair = self._fwd_emb
+            if emb_pair is None:
+                fwd_graph.disabled_reason = "no Embedding module located"
+                batch_logits = self.model.forward(
+                    input_ids = batch_ids, params = params,
+                )
+            else:
+                emod, einst = emb_pair
+                params["layer_instance"] = einst
+                ein = emod.prepare_for_device(batch_ids, params)
+                emod.forward(ein, params)
+                params.pop("layer_instance", None)
+                from exllamav3.generator import fwd_graph as _fg_mod
+                # Bucketed geometry joins the signature: see fwd_graph.make_key. The
+                # block-table width (already padded to ×16 pages = 4096-token buckets by
+                # _upload_arena's caller) is the only geometry the captured region still
+                # freezes on the host after the nvfp4 stage_range capture arm moved
+                # on-device; raw max_seq_len left the key so a growing context replays
+                # instead of recapturing every token.
+                fwd_key = _fg_mod.make_key(
+                    batch_ids.shape[0], batch_ids.shape[1], use_offsets,
+                    self.draft_model is not None,
+                    tuple(id(s) for s in batch_states) if batch_states is not None else (),
+                    max_pages_batch,
+                )
+                on_warm = None
+                if batch_states:
+                    from exllamav3.generator import fwd_graph as _fg_mod
+                    def on_warm(states = batch_states, n = _fg_mod._WARMUPS):
+                        for st in states:
+                            st.rewind(n)  # exactly the warmup executions
+                batch_logits = fwd_graph.run(
+                    fwd_key, {"input_ids": batch_ids, "params": params},
+                    self.model.forward, on_after_warmup = on_warm,
+                )
+        else:
+            batch_logits = self.model.forward(
+                input_ids = batch_ids,
+                params = params,
+            )
 
         # Keep only the fields needed below for draft-cache updates and drop the params dict so it cannot extend
         # references to recurrent state objects past this iteration.
@@ -2007,6 +2833,7 @@ class Generator:
         # position n gates position n+1, and constrained-decoding masks and sampling past IDs
         # must advance between positions.
         else:
+            draft_cpu = None  # [GS] drafthoist1 (a0a11799): host-staged draft window, set lazily per round
             W = batch_logits.shape[1]
             # Pass 1 over the batch: every job whose positions are independent (see batchable below) launches
             # its W samplers now, staging the device results in one pinned buffer, (bsz, W); the whole batch
@@ -2047,11 +2874,121 @@ class Generator:
                 staged_jobs[id(job)] = (staged, rng_state)
             # Also with nothing staged: the serial walk below waits for this pass anyway
             self._sync_verify_pass(batch_logits.device)
+            # candidate-token embedding warm, issued BEFORE the CPU verify walk: every
+            # staged sampler token (superset of the accepted ones) is already host-visible in the
+            # pinned buffer, so queueing the next round's embedding lookups now keeps the GPU busy
+            # while the serial walk commits. prefetch_tokens only warms the embedding cache - it
+            # mutates no job state - so warming rejected candidates is harmless; the per-position
+            # prefetch below stays as the authoritative warm for the committed tokens (cache hit).
+            if staged_jobs:
+                cand = []
+                for staged, _rng in staged_jobs.values():
+                    for sampled, _cuda in staged:
+                        if sampled[0].is_cuda:
+                            continue  # only host-visible (pinned/CPU) staged tokens are read here
+                        cand.extend(int(t) for t in sampled[0].view(-1).tolist())
+                if cand:
+                    self.model.prefetch_tokens(cand)
             for idx, (job, a, b) in enumerate(zip(self.active_jobs, logit_mapping[:-1], logit_mapping[1:])):
                 if a == b: continue
                 job_logits = batch_logits[a:b, :, :]
                 accepted_length = 1
                 rejected = 0
+                # [GS] sd-fast1 / penalty-fast1 (restored from validated 1.6.7 wheel): jobs the
+                # batched pass 1 skips (notably past-ID/penalty jobs, which `batchable` excludes)
+                # are still fast-synced here per job: pre-launch all W samplers with exact
+                # per-position penalty rows (sd_penalty.build_rows, device-side, no sync), pay one
+                # batched readback, and walk host-only. Without this, every fleet penalty request
+                # fell to the serial loop's per-position D2H syncs.
+                sd_fast = False
+                sd_pen_need = False
+                if _SD_FASTSYNC and draft_tokens is not None:
+                    sd_fast = (
+                        draft_tokens.shape[1] >= _SD_FAST_MINW
+                        and job.new_tokens >= 0
+                        and job.forced_ids is None
+                        and job.device_logit_mask is None
+                        and len(job.filters) == 0
+                        and len(job.sequences) == 1
+                        and not job.return_probs
+                        and job.return_top_tokens == 0
+                        and not job.sampler.reqs_torch_seed
+                    )
+                    if sd_fast:
+                        # Past-ID steps are allowed at ANY sustain/decay range (marker
+                        # penalty-fast1): build_rows() feeds each position its EXACT full row
+                        # committed ++ draft[:i], byte-identical to the row the serial path gives
+                        # position i when every earlier draft token matched, so the penalty kernels
+                        # see identical past_ids for any window. Any other past-ID consumer (DRY,
+                        # fused chains) still falls back to serial.
+                        from . import sd_penalty
+                        _pk = id(job.sampler)
+                        _pe = self.sd_pen_cache.get(_pk)
+                        if _pe is None or _pe[0] is not job.sampler:
+                            _ok, _need = sd_penalty.probe(job.sampler)
+                            self.sd_pen_cache[_pk] = (job.sampler, _ok, _need)
+                        else:
+                            _ok, _need = _pe[1], _pe[2]
+                        sd_fast, sd_pen_need = _ok, _need
+                    if not sd_fast and self.sd_fast_diag < 3:
+                        self.sd_fast_diag += 1
+                        print("SDFAST off:",
+                              "new_tokens", job.new_tokens,
+                              "forced", job.forced_ids is not None,
+                              "mask", job.device_logit_mask is not None,
+                              "filters", len(job.filters),
+                              "seqs", len(job.sequences),
+                              "probs", job.return_probs, job.return_top_tokens,
+                              "steps", [type(st).__name__ for st in getattr(job.sampler, "steps", ())],
+                              "seed", job.sampler.reqs_torch_seed, flush = True)
+                sd_tokens = None
+                if sd_fast:
+                    Wp = batch_logits.shape[1]
+                    pinned_f = self.sd_fast_pinned
+                    if pinned_f is None or pinned_f.shape[0] < Wp:
+                        self.sd_fast_pinned = pinned_f = torch.empty(
+                            (max(Wp, 256), 1), dtype = torch.long, pin_memory = True
+                        )
+                    launched_f = []
+                    sd_fast_sid = None
+                    if sd_pen_need:
+                        # Exact per-position penalty rows (marker penalty-fast1): row i =
+                        # committed ++ draft[:i], contiguous prefix views of one device buffer,
+                        # byte-identical to the serial path's past_ids at position i for ANY
+                        # sustain/decay window. Built from device tensors only: no sync, all ops
+                        # enqueue ahead of the sampler launches.
+                        sd_fast_sid, self.sd_pen_buf = sd_penalty.build_rows(
+                            job.current_device_ids, draft_tokens, j, Wp, self.sd_pen_buf,
+                            n_prev = (self.sd_pen_tail[1]
+                                      if self.sd_pen_tail is not None and self.sd_pen_tail[0] is job
+                                      else 0)  # penalty-tail1: same job => append-only prefix
+                        )
+                        if sd_fast_sid is not None:
+                            self.sd_pen_tail = (job, job.current_device_ids.shape[1])
+                        if sd_fast_sid is None:
+                            sd_fast = False
+                    if sd_fast:
+                        for i in range(Wp):
+                            launched_f.append(job.sampler.forward(
+                                job_logits[:, i:i + 1, :],
+                                sd_fast_sid[i] if sd_fast_sid is not None else job.current_device_ids,
+                                job.rng.randint(0, (1<<32)-1),
+                                self.tokenizer,
+                                logit_mask = None,
+                            ))
+                    torch.cuda.synchronize(batch_logits.device)
+                    for i, nt in enumerate(launched_f):
+                        pinned_f[i:i + 1].copy_(nt.view(1, 1), non_blocking = True)
+                    torch.cuda.synchronize(batch_logits.device)
+                    sd_tokens = pinned_f[:Wp].view(-1).tolist()
+                    if draft_cpu is None:
+                        draft_cpu = draft_tokens.tolist()
+                    self.sd_fast_rounds += 1
+                    if self.sd_fast_rounds == 1:
+                        print(f"SDFAST armed: first fast round, W={Wp}"
+                              + (", exact penalty rows" if sd_pen_need else ""), flush = True)
+                    elif self.sd_fast_rounds % 500 == 0:
+                        print(f"SDFAST rounds={self.sd_fast_rounds}", flush = True)
 
                 # Positions within a job are independent when no per-position constraint advances between
                 # them: no active filter (masks are rebuilt per accepted position), no sampling past IDs
@@ -2069,7 +3006,12 @@ class Generator:
                 for i in range(W):
                     positions_used = i + 1
                     token_logits = job_logits[:, i:i + 1, :]
-                    if staged is not None:
+                    if sd_fast:
+                        next_token = self.sd_fast_pinned[i:i + 1]
+                        next_k_tokens = None
+                        next_k_probs = None
+                        next_prob = None
+                    elif staged is not None:
                         (next_token, next_k_tokens, next_k_probs, next_prob), _ = staged[i]
                     else:
                         next_token, next_k_tokens, next_k_probs, next_prob = job.receive_logits(
@@ -2108,8 +3050,15 @@ class Generator:
                                     if "rejected_draft_tokens" in r_:
                                         r_["rejected_draft_tokens"] = job.rejected_draft_tokens
                                     break
-                        completed_jobs.append(job)
-                        break
+                            # per-request summary (logging-only): totals survive system
+                            # crowding of the per-round budget, so probe requests are always readable
+                            self._wg_rn = getattr(self, "_wg_rn", 0)
+                            if self._wg_rn < 100:
+                                self._wg_rn += 1
+                                print(f"[GS-WITNESS-G] REQ #{self._wg_rn} acc={job.accepted_draft_tokens} "
+                                      f"rej={job.rejected_draft_tokens}", flush = True)
+                            completed_jobs.append(job)
+                            break
 
                     # A banned-string match inside receive_sample just rewound the job, resetting cache pages and
                     # rolling back or replacing any recurrent state. The remaining logit positions extend a
@@ -2129,7 +3078,11 @@ class Generator:
                     # draft acceptance so state can be stashed at an exact page boundary.
                     if draft_tokens is not None and i < batch_logits.shape[1] - 1:
                         cp_boundary = batch_states is not None and job.is_stash_boundary()
-                        if draft_tokens[j, i].item() != sampled_token.item() or cp_boundary:
+                        if sd_fast:
+                            mismatch = draft_cpu[j][i] != sd_tokens[i]
+                        else:
+                            mismatch = draft_tokens[j, i].item() != sampled_token.item()
+                        if mismatch or cp_boundary:
                             rejected = reject_remainder(job, j, i, batch_states)
                             break
 
@@ -2169,6 +3122,86 @@ class Generator:
                 # Record per-round draft stats. Skip abandoned windows (banned-string rewind);
                 # checkpoint-boundary truncations are rare enough to count as ordinary rejections.
                 if draft_tokens is not None and rejected != -1:
+                    # round-exit witness (logging-only, first 50 rounds/boot): the exact
+                    # ints the comparator saw per position + accept bookkeeping. All values are CPU
+                    # lists already staged by the sd_fast path (or the serial capture above), so this
+                    # adds no GPU sync. Off-by-N shows as tgt shifting against draft; a comparator bug
+                    # shows as eq=[1,...] with acc=0.
+                    self._wg_n = getattr(self, "_wg_n", 0)
+                    if self._wg_n == 0:
+                        _dm = self.draft_model
+                        try:
+                            _am = getattr(_dm, "attached_model", None)
+                            _ais = (_am() is self.model) if callable(_am) else None
+                        except Exception:
+                            _ais = None
+                        _dh = getattr(_dm, "lm_head", None); _th = getattr(self.model, "lm_head", None)
+                        print(f"[GS-WITNESS-G] INIT draft={type(_dm).__name__} attached_is_model={_ais} "
+                              f"draft_head={'None' if _dh is None else type(_dh).__name__ + '@' + hex(id(_dh))} "
+                              f"target_head={'None' if _th is None else type(_th).__name__ + '@' + hex(id(_th))} "
+                              f"shared={_dh is _th and _dh is not None}", flush = True)
+                    if self._wg_n < 50:
+                        self._wg_n += 1
+                        _Wg = batch_logits.shape[1]
+                        if sd_fast:
+                            _dg = draft_cpu[j][:6]; _tg = sd_tokens[:6]
+                            _eg = [int(a == b) for a, b in zip(_dg, _tg)]
+                        else:
+                            _sp = getattr(self, "_wg_ser", None) or []; self._wg_ser = []
+                            _dg = [d for d, _ in _sp]; _tg = [t for _, t in _sp]
+                            _eg = [int(d == t) for d, t in _sp]
+                        _lg = int(job.current_device_ids.shape[1]) if job.current_device_ids is not None else -1
+                        print(f"[GS-WITNESS-G] R #{self._wg_n} fast={sd_fast} j={j} W={_Wg} "
+                              f"acc={accepted_length - 1} prop={_Wg - 1} len={_lg} "
+                              f"draft={_dg} tgt={_tg} eq={_eg}", flush = True)
+                    pend = getattr(job, "_replay_pending", None)
+                    if pend is not None:
+                        if _REPLAY_DEBUG:
+                            print(f"REPLAYDBG pend={pend} acc={accepted_length - 1} "
+                                  f"streak={getattr(job, 'replay_streak', 0)}", flush = True)
+                        # Hazard-adaptive width bandit: full accept doubles the aim
+                        # (capped at replay_max_tokens), a mid-window reject halves it and
+                        # closes the gate; steady state rides ~1/h for per-position
+                        # rejection hazard h. Rejection sampling keeps every round lossless.
+                        job._replay_pending = None
+                        if accepted_length - 1 >= pend:
+                            job.replay_streak = getattr(job, "replay_streak", 0) + 1
+                            job.replay_width = min(self.replay_max_tokens,
+                                                   max(pend * 2, self.hybrid_draft_tokens))
+                            self._replay_warm = job.replay_width
+                            # Aggressive recovery: a full accept quadruples the aim.
+                            job.replay_cap = min(self.replay_max_tokens,
+                                                 max(getattr(job, "replay_cap", self.hybrid_draft_tokens) * 4,
+                                                     pend * 2))
+                        else:
+                            if pend > self.hybrid_draft_tokens:
+                                self.replay_rejects += 1
+                            job.replay_streak = 0
+                            job.replay_width = max(self.hybrid_draft_tokens, pend // 2)
+                            self._replay_warm = job.replay_width
+                            # Quarter rule: only an UNPRODUCTIVE miss (acc < pend/4)
+                            # halves the aim; a productive partial grab keeps it.
+                            if accepted_length - 1 < pend // 4:
+                                job.replay_cap = max(self.hybrid_draft_tokens, pend // 2)
+                            else:
+                                job.replay_cap = max(self.hybrid_draft_tokens, pend)
+                    if job._depth_rec is not None:
+                        _dt.record(job._depth_rec, draft_tokens.shape[-1], accepted_length - 1)
+                        pt = getattr(self, "_pool_tick", 0) + 1
+                        self._pool_tick = pt
+                        rc = getattr(self, "recurrent_cache", None)
+                        if rc is not None and pt % 512 == 0 and \
+                                time.monotonic() - getattr(self, "_pool_print_ts", 0.0) >= 60.0:
+                            # [POOL] witness: the eviction-graceful claim for
+                            # widened replay on recurrent models rests on these counters;
+                            # silent metrics are unfalsifiable. Every 512 recorded rounds,
+                            # floored at 60 s wall-clock: a bare count divisor ties this
+                            # line's rate to engine speed (user log-rate policy-10-16).
+                            self._pool_print_ts = time.monotonic()
+                            m = rc.metrics
+                            print(f"[POOL] stashed={len(rc)} size={rc.current_size / 2**30:.2f}GiB "
+                                  f"evict={m['stash_evictions']} stranded={m['stash_evictions_stranded']} "
+                                  f"livekv={m['stash_evictions_live_kv']} pruned={m['stash_pruned']}")
                     if self.record_draft_stats:
                         job.draft_stats.append((
                             job.new_tokens,
@@ -2177,7 +3210,7 @@ class Generator:
                         ))
 
                 # The last sampled token leads the next forward
-                self.model.prefetch_tokens([sampled_token.item()])
+                self.model.prefetch_tokens([sd_tokens[i] if sd_fast else sampled_token.item()])
 
                 accepted_lengths.append(accepted_length)
                 j += 1
@@ -2240,6 +3273,19 @@ class Generator:
                 update_params["recurrent_states"] = [job.recurrent_state.draft for job in drafting]
                 lengths = [0 if id(job) in rewound_jobs or job.recurrent_state is None else n
                            for job, n in zip(drafting, accepted_lengths)]
+                # [MTP-DESYNC] Reconcile lagging draft recurrent states before plan_state_rows:
+                # a rewind or a fresh-state replay can leave the state BEHIND the cloned
+                # round-start cache_seqlens it is about to be planned against. A gap of at most
+                # one page is closed by advancing the position (the gap's ring rows were never
+                # drafted; the next DFlash update rewrites them), so the accepted rows still
+                # land on the target's layout. Deeper lag is left to plan_state_rows' own fence.
+                gap_positions = p_cache_seqlens.tolist()
+                for j, rs in enumerate(update_params["recurrent_states"]):
+                    if lengths[j] <= 0 or rs is None or rs.exported:
+                        continue
+                    target_pos = gap_positions[j]
+                    if 0 < target_pos - rs.position <= PAGE_SIZE:
+                        rs.position = target_pos
             self.draft_model.update_kv_from_target(
                 target_hidden = p_export_states,
                 cache = self.draft_cache,
@@ -2328,6 +3374,14 @@ class Generator:
         the iteration task for every job.
         """
         try:
+            self._offer_job_pages_to_disk(job)
+        except Exception:
+            logger.error(
+                "reap_failed_job: offering the failed job's pages to the disk tier raised; "
+                "the tier keeps what it already holds",
+                exc_info = True,
+            )
+        try:
             job.deallocate_pages()
         except Exception:
             logger.error(
@@ -2347,15 +3401,51 @@ class Generator:
         })
 
 
+    def _admission_free_bytes(self) -> int:
+        """
+        Bytes the device reports free, for the VRAM admission gate, or -1 when it cannot be
+        measured (no CUDA context, driver not answering). Unreadable means the gate is open:
+        refusing every prefill because a query failed would stall the queue outright.
+        """
+        try:
+            return int(torch.cuda.mem_get_info()[0])
+        except Exception:
+            if not self._admission_warned:
+                self._admission_warned = True
+                logger.warning(
+                    "VRAM admission gate disabled: torch.cuda.mem_get_info() did not answer, "
+                    "so jobs start without a free-memory check"
+                )
+            return -1
+
+
+    def _admission_prompt_tokens(self, job) -> int:
+        """
+        Tokens a pending job still has to ingest before it can decode, the figure the
+        admission gate prices its prompt tier on.
+
+        0 - which the gate treats as a decode-only admission and never blocks - covers a
+        resumed job whose prompt is already in the cache, and a sequence that reports no
+        token spine at all.
+        """
+        if job.is_prefill_done():
+            return 0
+        return max((len(seq.sequence_ids) for seq in job.sequences), default = 0)
+
+
+    _fairness_holds: int = 0  # consecutive passes held for an aged elder; bounded, see the clause below
+
     def iterate_start_jobs(self, results: list):
         """
-        Move pending jobs into the active set when batch and cache capacity allow.
+        Move pending jobs into the active set when batch, cache and VRAM capacity allow.
 
-        Jobs are considered in queue order, but a job can be skipped temporarily if it would exceed max_batch_size
-        or needs more fresh pages than are currently unreferenced. Later jobs may start if they fit, which improves
-        utilization, but each skipped job accumulates a skip count; once any skipped job reaches max_skips, startup
-        stops for this iteration to preserve approximate queue fairness. Started jobs allocate their cache pages
-        immediately and emit a "started" event.
+        Jobs are considered in queue order, but a job can be skipped temporarily if it would exceed max_batch_size,
+        needs more fresh pages than are currently unreferenced, or - if it still has a prompt to ingest - cannot be
+        priced inside the device's free memory plus admission_margin_granules. A refused job stays queued exactly as
+        a page-short one does and starts on a later pass when memory frees; nothing raises. Later jobs may start if
+        they fit, which improves utilization, but each skipped job accumulates a skip count; once any skipped job
+        reaches max_skips, startup stops for this iteration to preserve approximate queue fairness. Started jobs
+        allocate their cache pages immediately and emit a "started" event.
         """
 
         # Get current max batch
@@ -2368,20 +3458,64 @@ class Generator:
             len(self.pending_jobs) and
             current_max_batch < self.max_batch_size):
 
+            # VRAM admission budget for this pass, spent as jobs start. Reading free memory
+            # once and testing every candidate against it is not enough: two large prefills
+            # admitted in the same pass both see the same free figure, then both pay their
+            # peak, which is the cliff this gate closes (measured: n concurrent large
+            # prefills peak at 21.63 + n * 1.55 GiB and bust 23.59 GiB usable at n >= 2).
+            free_bytes = self._admission_free_bytes()
+
             skipped_jobs = []
             for job in self.pending_jobs.copy():
 
                 if (len(job.sequences) + current_max_batch > self.max_batch_size or
                         job.current_new_pages_required() > self.pagetable.num_unreferenced_pages()):
                     skipped_jobs.append(job)
+                    job.skips += 1  # honest aging: every refusal counts, not only one a later start caused
                     continue
 
-                # Make sure the job we're about to add doesn't skip a job that's been skipped too many times
-                for j in skipped_jobs:
-                    if j.skips >= j.max_skips:
-                        return
-                for j in skipped_jobs:
-                    j.skips += 1
+                # Price this job's prompt tier against what is left of the budget
+                gate_tokens = self._admission_prompt_tokens(job)
+                if free_bytes >= 0 and \
+                        (refusal := refusal_reason(free_bytes, gate_tokens, self.admission_margin_granules)) is not None:
+                    job.admission_skips += 1
+                    self._pass_refusals += 1  # feeds the async back-off below
+                    if job.admission_skips == 1 or job.admission_skips % 100 == 0:
+                        logger.warning(
+                            "VRAM admission refused: job %s (refusal #%d): %s",
+                            job.serial_number, job.admission_skips, refusal)
+                    if self.admission_starve_limit_skips and \
+                            job.admission_skips >= self.admission_starve_limit_skips:
+                        self.pending_jobs.remove(job)
+                        self.reap_failed_job(job, RuntimeError(
+                            "VRAM admission starved after %d refusals: %s"
+                            % (job.admission_skips, refusal)), results)
+                        continue
+                    skipped_jobs.append(job)
+                    job.skips += 1  # honest aging
+                    continue
+
+                # Fairness with a BOUNDED hold. An elder that has aged out keeps its place, so this
+                # pass stops for it (break, not return: the caller's pass bookkeeping stays reachable).
+                # The old clause returned from the pass on every candidate while skips was never
+                # reset, so one permanently unfittable elder denied service to every later job for
+                # its whole wait (measured: 22-token requests paid 102.5-489.0 s of `queued`
+                # for 0.07 s of compute). After max_skips holds the queue flows again and the aged
+                # counters restart, so fairness and utilization alternate instead of the queue
+                # freezing behind one job.
+
+                aged = [j for j in skipped_jobs if j.max_skips is not None and j.skips >= j.max_skips]
+                if aged:
+                    if self._fairness_holds < max(j.max_skips for j in aged):
+                        self._fairness_holds += 1
+                        break
+                    for j in aged:
+                        j.skips = 0
+
+                # Starting a job ends this pass's hold and clears its own waiting record
+                self._fairness_holds = 0
+                job.skips = 0
+                job.admission_skips = 0
 
                 # Add job to active list
                 self.pending_jobs.remove(job)
@@ -2395,6 +3529,10 @@ class Generator:
                     self.reap_failed_job(job, e, results)
                     continue
                 current_max_batch += len(job.sequences)
+                if free_bytes >= 0:
+                    # Spend this job's tier from the pass budget, so the next candidate is
+                    # priced against the peak this one is about to reach
+                    free_bytes -= prompt_cost_granules(gate_tokens) * GRANULE_BYTES
 
                 r = {
                     "job": job,

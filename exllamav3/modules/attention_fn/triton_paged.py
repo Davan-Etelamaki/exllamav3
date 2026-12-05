@@ -15,6 +15,82 @@ from ...util.tensor import g_tensor_cache
 _HAS_GATHER = hasattr(tl, "gather")
 _QC_HAS_GATHER = tl.constexpr(_HAS_GATHER)
 
+# Restored 2026-12-01: the upstream merge took upstream's triton_paged.py, which never had
+# this fork-side JIT fast path, while fork-side consumers (cache/nvfp4.update_kv) still
+# import it -> ImportError at boot (raws 39). Helper body is verbatim from fork head
+# b7a355c7^.
+
+import logging
+_logger = logging.getLogger(__name__)
+
+_FAST_DISPATCH = None
+_FAST_DISPATCH_LOGGED = False
+_TRITON_KNOBS = None
+_TRITON_DRIVER = None
+_COMPUTE_CACHE_KEY = None
+
+
+def _fast_dispatch(fn, grid, args, consts):
+    """JIT-dispatch cache-hit fast path (triton 3.6): replicate JITFunction.run's hot branch —
+    binder + compute_cache_key + CompiledKernel.run — while skipping the pre_run_hooks loop,
+    the used_global_vals scan and the kwargs dict churn. Specialization stays the binder's, so
+    pointer-alignment / ==1 keys cannot drift. Falls back to the ordinary dispatch when the
+    triton internals are absent, the kernel is not yet compiled for this specialization, or the
+    internals drift at runtime (e.g. a Triton upgrade changes the device_caches tuple arity).
+    The triton module imports happen ONCE in the gate, not per launch; a fallback is logged once."""
+    global _FAST_DISPATCH, _FAST_DISPATCH_LOGGED, _TRITON_KNOBS, _TRITON_DRIVER, _COMPUTE_CACHE_KEY
+    if _FAST_DISPATCH is None:
+        try:
+            import inspect
+            from triton.runtime.jit import JITFunction, compute_cache_key
+            from triton import knobs
+            from triton.runtime import driver
+            # device_caches is an instance attr; gate on run()'s source shape instead
+            ok = ("device_caches" in inspect.getsource(JITFunction.run)
+                  and "packed_metadata" in inspect.getsource(JITFunction.run))
+            if ok:
+                _TRITON_KNOBS, _TRITON_DRIVER, _COMPUTE_CACHE_KEY = knobs, driver, compute_cache_key
+            _FAST_DISPATCH = ok
+        except Exception:
+            _FAST_DISPATCH = False
+        if not _FAST_DISPATCH and not _FAST_DISPATCH_LOGGED:
+            _FAST_DISPATCH_LOGGED = True
+            _logger.warning("[EXL3] triton JIT fast-dispatch unavailable; ordinary dispatch (logged once)")
+    if not _FAST_DISPATCH:
+        return fn[grid](*args, **consts)
+    knobs, driver, compute_cache_key = _TRITON_KNOBS, _TRITON_DRIVER, _COMPUTE_CACHE_KEY
+    try:
+        dev = driver.active.get_current_device()
+        entry = getattr(fn, "device_caches", {}).get(dev)
+        if entry is None:
+            return fn[grid](*args, **consts)
+        kernel_cache, key_cache, target, backend, binder = entry
+        kw = {"debug": fn.debug or knobs.runtime.debug,
+              "instrumentation_mode": knobs.compilation.instrumentation_mode}
+        bound_args, spec, options = binder(*args, **consts, **kw)
+        key = compute_cache_key(key_cache, spec, options)
+        kernel = kernel_cache.get(key)
+        if kernel is None:
+            return fn[grid](*args, **consts)
+        grid_size = len(grid)
+        grid_0 = grid[0]
+        grid_1 = grid[1] if grid_size > 1 else 1
+        grid_2 = grid[2] if grid_size > 2 else 1
+        stream = driver.active.get_current_stream(dev)
+        vals = list(bound_args.values())
+        launch_metadata = kernel.launch_metadata(grid, stream, *vals)
+        kernel.run(grid_0, grid_1, grid_2, stream, kernel.function, kernel.packed_metadata,
+                   launch_metadata, knobs.runtime.launch_enter_hook, knobs.runtime.launch_exit_hook,
+                   *vals)
+        return kernel
+    except Exception:
+        # Internals drifted mid-run: degrade to ordinary dispatch, never raise on the hot path.
+        _FAST_DISPATCH = False
+        if not _FAST_DISPATCH_LOGGED:
+            _FAST_DISPATCH_LOGGED = True
+            _logger.warning("[EXL3] triton JIT fast-dispatch internal change; permanent fallback (logged once)")
+        return fn[grid](*args, **consts)
+
 
 def _is_power_of_2(x: int) -> bool:
     return x > 0 and (x & (x - 1)) == 0
@@ -1116,6 +1192,63 @@ def _qc_load_v(qwords, scales, tok_rows, kv_head, offs_d, mask_n,
     return ((raw.to(tl.float32) - mh) * scx).to(tl.float16)
 
 
+# --- NVFP4 online-dequant tile loads. Format (spec, RadixArk-compatible): two E2M1 codes per
+# uint8 byte, low nibble = even element; one E4M3 block scale per 16 elements (scale = amax/6).
+# The E2M1 positive lattice {0,.5,1,1.5,2,3,4,6} is exactly representable in f16, so a code
+# decodes by direct f16 bit-pattern assembly (arithmetic decoder, replacing a 7-step tl.where
+# cascade: bit-identical over all 16 codes and faster). The f16 lattice value times the
+# e4m3→f16-exact scale needs no rounding (≤7 significant bits), so the tile is bit-identical
+# to cache/nvfp4.nvfp4_dequantize — the same values the staging pool feeds the fp16 kernels.
+
+@triton.jit
+def _nvfp4_dq_codes(codes, sc):
+    """codes: int32 tile of packed nibble values (any shape); sc: f16 tile broadcastable to it.
+    Returns the dequantized f16 tile: lattice bits by arithmetic assembly, sign by XOR."""
+    m = codes & 7
+    bits = ((14 + (m >> 1)) << 10) | ((m & 1) << 9)     # m >= 2: normal f16 exponent/mantissa bits
+    bits = tl.where(m == 1, 0x3800, bits)                # 0.5
+    bits = tl.where(m == 0, 0, bits)                     # 0.0 (also kills the -0.0 sign variant)
+    bits = bits ^ ((codes >> 3) << 15)                   # sign nibble bit
+    return bits.to(tl.int16).to(tl.float16, bitcast = True) * sc
+
+
+@triton.jit
+def _nvfp4_load_kv(n4, scales, tok_rows, mask_n, kv_head,
+                   BLOCK_N: tl.constexpr,
+                   n_kv_heads: tl.constexpr, head_dim: tl.constexpr, HD_PAD: tl.constexpr):
+    """(BLOCK_N, HD_PAD) f16 tile of one kv head's rows from NVFP4 packed pages: n4 is the packed
+    uint8 tensor viewed as rows of n_kv_heads * head_dim/2 bytes, scales the per-16 E4M3 tensor
+    viewed as rows of n_kv_heads * head_dim/16 bytes. tok_rows indexes physical rows (int32 or
+    int64); mask_n drops rows past the sequence end. Low nibble = even element (tl.interleave order)."""
+    HALF: tl.constexpr = head_dim // 2
+    G: tl.constexpr = head_dim // 16
+    cb = tl.arange(0, HD_PAD // 2)
+    b = tl.load(n4 + tok_rows[:, None].to(tl.int64) * (n_kv_heads * HALF) + kv_head * HALF + cb[None, :],
+                mask = mask_n[:, None] & (cb < HALF)[None, :], other = 0).to(tl.int32)
+    cg = tl.arange(0, HD_PAD // 16)
+    s = tl.load(scales + tok_rows[:, None].to(tl.int64) * (n_kv_heads * G) + kv_head * G + cg[None, :],
+                mask = mask_n[:, None] & (cg < G)[None, :], other = 0.0)
+    s16 = s.to(tl.float16)                               # e4m3 -> f16: exact
+    se = tl.reshape(tl.broadcast_to(s16[:, :, None], (BLOCK_N, HD_PAD // 16, 8)), (BLOCK_N, HD_PAD // 2))
+    lo = _nvfp4_dq_codes(b & 15, se)
+    hi = _nvfp4_dq_codes((b >> 4) & 15, se)
+    return tl.interleave(lo, hi)                         # (BLOCK_N, HD_PAD)
+
+
+@triton.jit
+def _nvfp4_load_kt(n4, scales, tok_rows, mask_n, kv_head,
+                   BLOCK_N: tl.constexpr,
+                   n_kv_heads: tl.constexpr, head_dim: tl.constexpr, HD_PAD: tl.constexpr):
+    return tl.trans(_nvfp4_load_kv(n4, scales, tok_rows, mask_n, kv_head, BLOCK_N, n_kv_heads, head_dim, HD_PAD))
+
+
+@triton.jit
+def _nvfp4_load_v(n4, scales, tok_rows, mask_n, kv_head,
+                  BLOCK_N: tl.constexpr,
+                   n_kv_heads: tl.constexpr, head_dim: tl.constexpr, HD_PAD: tl.constexpr):
+    return _nvfp4_load_kv(n4, scales, tok_rows, mask_n, kv_head, BLOCK_N, n_kv_heads, head_dim, HD_PAD)
+
+
 @triton.jit
 def _decode_split_body(
     q,
@@ -1158,6 +1291,9 @@ def _decode_split_body(
     D_REL: tl.constexpr,       # > 0: factored rel_bias (rel = clipped states, rel_bank = reversed fp16 bank)
     D_REL_PAD: tl.constexpr,   # max(16, next_pow2(D_REL))
     T_W: tl.constexpr,         # next_pow2(BLOCK_N + q_len - 1) for q_len > 1 gather
+    NVFP4: tl.constexpr = False,  # True: k_cache/v_cache are NVFP4 packed uint8 planes (two E2M1
+                                  # codes per byte, low nibble = even element) and k_scales/v_scales
+                                  # the per-16 E4M3 scales; tiles dequant online via the lattice decoder
 ):
     """Flash-decoding phase 1: one program per (batch, kv_head, row block, kv split). The rows of a
     kv head are its (query position, sibling q head) pairs packed densely (decode_row_layout), so a
@@ -1240,7 +1376,10 @@ def _decode_split_body(
         if page_size % BLOCK_N == 0:
             phys = tl.load(block_table_b + n0 // page_size)
             base_row = phys.to(tl.int64) * page_size + (n0 % page_size)
-            if QCK > 0:
+            if NVFP4:
+                k_tile = _nvfp4_load_kt(k_cache, k_scales, base_row + offs_n_base,
+                                        offs_n < n_end, kv_head, BLOCK_N, n_kv_heads, head_dim, HD_PAD)
+            elif QCK > 0:
                 k_tile = _qc_load_kt(
                     k_cache + base_row * (gpt * QCK),
                     k_scales + base_row * gpt,
@@ -1262,7 +1401,10 @@ def _decode_split_body(
                 other=0,
             )
             tok_rows = phys * page_size + page_off
-            if QCK > 0:
+            if NVFP4:
+                k_tile = _nvfp4_load_kt(k_cache, k_scales, tok_rows,
+                                        offs_n < n_end, kv_head, BLOCK_N, n_kv_heads, head_dim, HD_PAD)
+            elif QCK > 0:
                 k_tile = _qc_load_kt(k_cache, k_scales, tok_rows, kv_head, offs_d, offs_n < n_end, QCK, n_kv_heads, head_dim, HD_PAD)
             else:
                 k_ptrs = k_cache + ((tok_rows[None, :] * n_kv_heads + kv_head) * head_dim + offs_d[:, None])
@@ -1320,7 +1462,10 @@ def _decode_split_body(
         l_new = l * alpha + tl.sum(p, axis=1)
 
         if page_size % BLOCK_N == 0:
-            if QCV > 0:
+            if NVFP4:
+                v_tile = _nvfp4_load_v(v_cache, v_scales, base_row + offs_n_base,
+                                       offs_n < n_end, kv_head, BLOCK_N, n_kv_heads, head_dim, HD_PAD)
+            elif QCV > 0:
                 v_tile = _qc_load_v(
                     v_cache + base_row * (gpt * QCV),
                     v_scales + base_row * gpt,
@@ -1334,7 +1479,10 @@ def _decode_split_body(
                 else:
                     v_tile = tl.load(v_ptrs, mask=offs_n[:, None] < n_end, other=0.0)
         else:
-            if QCV > 0:
+            if NVFP4:
+                v_tile = _nvfp4_load_v(v_cache, v_scales, tok_rows,
+                                       offs_n < n_end, kv_head, BLOCK_N, n_kv_heads, head_dim, HD_PAD)
+            elif QCV > 0:
                 v_tile = _qc_load_v(v_cache, v_scales, tok_rows, kv_head, offs_d, offs_n < n_end, QCV, n_kv_heads, head_dim, HD_PAD)
             else:
                 v_ptrs = v_cache + ((tok_rows[:, None] * n_kv_heads + kv_head) * head_dim + offs_d[None, :])
@@ -1459,6 +1607,98 @@ def _paged_attn_decode_split_kernel_pq(
 ):
     _decode_split_body(
         q, k_cache, v_cache, block_table, cache_seqlens, out, partial_o, partial_ml, k_scales, v_scales, h32, split_len, num_pages_per_seq, num_splits, sinks, rel, rel_bank, QCK, QCV, q_len, kv_append_len, n_q_heads, n_kv_heads, page_size, head_dim, HD_PAD, scale, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, SOFTCAP, FINAL, HAS_SINKS, BLOCK_ROWS, BLOCK_N, SINK_ROWS, REL_EXTENT, D_REL, D_REL_PAD, T_W,
+    )
+
+
+# NVFP4 decode-lane split wrappers: the same upstream body with the tile loads switched to the
+# packed-plane online dequant (NVFP4 constexpr). k_cache/v_cache are the packed uint8 pages and
+# k_scales/v_scales the per-16 E4M3 scales; QCK/QCV stay 0 (no exl3 bit-plane path, no rotation).
+@triton.jit
+def _paged_attn_decode_split_kernel_nvfp4(
+    q,
+    k_cache,
+    v_cache,
+    block_table,
+    cache_seqlens,
+    out,
+    partial_o,
+    partial_ml,
+    k_scales,
+    v_scales,
+    h32,
+    split_len,
+    num_pages_per_seq,
+    num_splits,
+    sinks,
+    QCK: tl.constexpr,
+    QCV: tl.constexpr,
+    q_len: tl.constexpr,
+    kv_append_len: tl.constexpr,
+    n_q_heads: tl.constexpr,
+    n_kv_heads: tl.constexpr,
+    page_size: tl.constexpr,
+    head_dim: tl.constexpr,
+    HD_PAD: tl.constexpr,
+    scale: tl.constexpr,
+    CAUSAL: tl.constexpr,
+    WINDOW_LEFT: tl.constexpr,
+    WINDOW_RIGHT: tl.constexpr,
+    SOFTCAP: tl.constexpr,
+    FINAL: tl.constexpr,
+    HAS_SINKS: tl.constexpr,
+    BLOCK_ROWS: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    _decode_split_body(
+        q, k_cache, v_cache, block_table, cache_seqlens, out, partial_o, partial_ml, k_scales, v_scales, h32, split_len, num_pages_per_seq, num_splits, sinks, q, q, QCK, QCV, q_len, kv_append_len, n_q_heads, n_kv_heads, page_size, head_dim, HD_PAD, scale, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, SOFTCAP, FINAL, HAS_SINKS, BLOCK_ROWS, BLOCK_N, False, 0, 0, 16, 16, True,
+    )
+
+
+@triton.jit
+def _paged_attn_decode_split_kernel_pq_nvfp4(
+    q,
+    k_cache,
+    v_cache,
+    block_table,
+    cache_seqlens,
+    out,
+    partial_o,
+    partial_ml,
+    k_scales,
+    v_scales,
+    h32,
+    split_len,
+    num_pages_per_seq,
+    num_splits,
+    sinks,
+    rel,
+    rel_bank,
+    QCK: tl.constexpr,
+    QCV: tl.constexpr,
+    q_len: tl.constexpr,
+    kv_append_len: tl.constexpr,
+    n_q_heads: tl.constexpr,
+    n_kv_heads: tl.constexpr,
+    page_size: tl.constexpr,
+    head_dim: tl.constexpr,
+    HD_PAD: tl.constexpr,
+    scale: tl.constexpr,
+    CAUSAL: tl.constexpr,
+    WINDOW_LEFT: tl.constexpr,
+    WINDOW_RIGHT: tl.constexpr,
+    SOFTCAP: tl.constexpr,
+    FINAL: tl.constexpr,
+    HAS_SINKS: tl.constexpr,
+    BLOCK_ROWS: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    SINK_ROWS: tl.constexpr,
+    REL_EXTENT: tl.constexpr,
+    D_REL: tl.constexpr,
+    D_REL_PAD: tl.constexpr,
+    T_W: tl.constexpr,
+):
+    _decode_split_body(
+        q, k_cache, v_cache, block_table, cache_seqlens, out, partial_o, partial_ml, k_scales, v_scales, h32, split_len, num_pages_per_seq, num_splits, sinks, rel, rel_bank, QCK, QCV, q_len, kv_append_len, n_q_heads, n_kv_heads, page_size, head_dim, HD_PAD, scale, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, SOFTCAP, FINAL, HAS_SINKS, BLOCK_ROWS, BLOCK_N, SINK_ROWS, REL_EXTENT, D_REL, D_REL_PAD, T_W, True,
     )
 
 
@@ -1621,6 +1861,62 @@ def _paged_attn_decode_combine_kernel_pq(
     )
 
 
+
+@triton.jit
+def _paged_attn_decode_combine_kernel(
+    partial_o,
+    partial_ml,
+    out,
+    h32,
+    num_splits,
+    sinks,
+    QCV: tl.constexpr,
+    HAS_SINKS: tl.constexpr,
+    q_len: tl.constexpr,
+    n_q_heads: tl.constexpr,
+    n_kv_heads: tl.constexpr,
+    head_dim: tl.constexpr,
+    HD_PAD: tl.constexpr,
+    V_DIM: tl.constexpr,
+    BLOCK_ROWS: tl.constexpr,
+    ROWS_SUB: tl.constexpr,
+    D_SUB: tl.constexpr,
+):
+    _decode_combine_body(
+        partial_o, partial_ml, out, h32, num_splits, sinks, QCV, HAS_SINKS, q_len, n_q_heads, n_kv_heads, head_dim, HD_PAD, V_DIM, BLOCK_ROWS, ROWS_SUB, D_SUB, False,
+        out, False,
+    )
+
+
+@triton.jit
+def _paged_attn_decode_combine_kernel_pq(
+    partial_o,
+    partial_ml,
+    out,
+    h32,
+    num_splits,
+    sinks,
+    QCV: tl.constexpr,
+    HAS_SINKS: tl.constexpr,
+    q_len: tl.constexpr,
+    n_q_heads: tl.constexpr,
+    n_kv_heads: tl.constexpr,
+    head_dim: tl.constexpr,
+    HD_PAD: tl.constexpr,
+    V_DIM: tl.constexpr,
+    BLOCK_ROWS: tl.constexpr,
+    ROWS_SUB: tl.constexpr,
+    D_SUB: tl.constexpr,
+    SINK_ROWS: tl.constexpr,
+    gate,
+    HAS_GATE: tl.constexpr,
+):
+    _decode_combine_body(
+        partial_o, partial_ml, out, h32, num_splits, sinks, QCV, HAS_SINKS, q_len, n_q_heads, n_kv_heads, head_dim, HD_PAD, V_DIM, BLOCK_ROWS, ROWS_SUB, D_SUB, SINK_ROWS,
+        gate, HAS_GATE,
+    )
+
+
 def decode_row_layout(q_len: int, group_size: int, hd_pad: int) -> tuple[int, int]:
     """(BLOCK_ROWS, row blocks per kv head) for the decode split / combine kernels.
 
@@ -1667,6 +1963,9 @@ def paged_attn_triton_decode(
     num_splits: int | None = None,
     max_kv_len: int | None = None,
     qc: tuple | None = None,            # (k_scales, v_scales, k_bits, v_bits): caches are packed int32
+    k_scales: torch.Tensor | None = None, # NVFP4: per-16 E4M3 scale plane for K (nvfp4=True only)
+    v_scales: torch.Tensor | None = None, # NVFP4 companion of k_scales
+    nvfp4: bool = False,                  # True: k_cache/v_cache are packed uint8 NVFP4 planes
     pre_appended_len: int = 0,          # new tokens already written to the cache; count but don't append
     n_kv_heads_override: int | None = None,
     num_warps: int | None = None,
@@ -1682,7 +1981,24 @@ def paged_attn_triton_decode(
     _check_tensor("cache_seqlens", cache_seqlens, None)
 
     bsz, q_len, n_q_heads, head_dim = q.shape
-    if qc is None:
+    if nvfp4:
+        if qc is not None:
+            raise ValueError("nvfp4 and qc describe different cache formats")
+        _check_tensor("k_cache", k_cache, torch.uint8)
+        _check_tensor("v_cache", v_cache, torch.uint8)
+        _check_tensor("k_scales", k_scales, None)
+        _check_tensor("v_scales", v_scales, None)
+        f8 = getattr(torch, "float8_e4m3fn", None)
+        if f8 is None or k_scales.dtype != f8 or v_scales.dtype != f8:
+            raise ValueError("nvfp4 scale planes must be float8_e4m3fn")
+        if k_cache.ndim != 4 or v_cache.shape != k_cache.shape:
+            raise ValueError("nvfp4 k/v caches must be rank-4 with matching shape")
+        _, page_size, n_kv_heads, cache_half = k_cache.shape
+        if cache_half * 2 != head_dim:
+            raise ValueError("nvfp4 packed cache width must be head_dim / 2")
+        if k_scales.shape != (k_cache.shape[0], page_size, n_kv_heads, head_dim // 16) or v_scales.shape != k_scales.shape:
+            raise ValueError("nvfp4 scale planes must be [pages, page_size, kv_heads, head_dim // 16]")
+    elif qc is None:
         _check_tensor("k_cache", k_cache)
         _check_tensor("v_cache", v_cache)
         if q.ndim != 4 or k_cache.ndim != 4 or v_cache.ndim != 4:
@@ -1701,7 +2017,7 @@ def paged_attn_triton_decode(
         raise ValueError("n_q_heads must be divisible by n_kv_heads")
     if head_dim > 512:
         raise ValueError("paged_attn_triton_decode supports head_dim <= 512")
-    if qc is not None and head_dim % 32 != 0:
+    if (qc is not None or nvfp4) and head_dim % 32 != 0:
         raise ValueError("quantized caches need head_dim to be a multiple of 32")
     hd_pad = triton.next_power_of_2(head_dim)   # tile width; non-power-of-two dims are zero-padded
     if q_len > 16:
@@ -1711,8 +2027,14 @@ def paged_attn_triton_decode(
     if k is not None or v is not None:
         if k is None or v is None:
             raise ValueError("k and v must be provided together")
-        _check_tensor("k", k)
-        _check_tensor("v", v)
+        if nvfp4:
+            _check_tensor("k", k, None)
+            _check_tensor("v", v, None)
+            if k.dtype not in (torch.float16, torch.bfloat16) or v.dtype != k.dtype:
+                raise ValueError("nvfp4 append needs contiguous fp16 or bf16 k/v")
+        else:
+            _check_tensor("k", k)
+            _check_tensor("v", v)
         if k.shape[:1] != (bsz,) or k.shape[2:] != (n_kv_heads, head_dim):
             raise ValueError("k/v shape must be [batch, seqlen_new, kv_heads, head_dim]")
         kv_append_len = k.shape[1]
@@ -1729,11 +2051,17 @@ def paged_attn_triton_decode(
     )
     per_query = sink_rows or rel_extent > 0
     d_rel_pad = max(16, triton.next_power_of_2(d_rel)) if d_rel > 0 else 16
-    split_kernel = _paged_attn_decode_split_kernel_pq if per_query else _paged_attn_decode_split_kernel
+    if nvfp4:
+        split_kernel = _paged_attn_decode_split_kernel_pq_nvfp4 if per_query else _paged_attn_decode_split_kernel_nvfp4
+    else:
+        split_kernel = _paged_attn_decode_split_kernel_pq if per_query else _paged_attn_decode_split_kernel
 
     if qc is not None:
         k_scales, v_scales, qck, qcv = qc
         h32 = _get_h32(q.device)
+    elif nvfp4:
+        qck = qcv = 0                  # packed NVFP4 planes are neither bit-plane nor rotated
+        h32 = q                        # dummy: the combine pass skips the rotation at QCV = 0
     else:
         k_scales, v_scales, qck, qcv = q, q, 0, 0
         h32 = q
@@ -1794,7 +2122,7 @@ def paged_attn_triton_decode(
 
     with torch.cuda.device(q.device):
         pick_key = (head_dim, hd_pad, qck, qcv, q_len, block_rows, h_blocks, bool(causal), window_left >= 0,
-                    window_right >= 0, has_sinks, num_warps, num_stages, candidates[0]) + \
+                    window_right >= 0, has_sinks, num_warps, num_stages, candidates[0], nvfp4) + \
                    ((sink_rows, rel_extent, d_rel, d_rel_pad) if per_query else ())
         block_n = pick_config(
             q.device, "paged_attn_decode", pick_key, candidates,
@@ -1803,8 +2131,15 @@ def paged_attn_triton_decode(
         args, num_splits, partial_o, partial_ml = prepare(block_n)
 
         if k is not None and kv_append_len:
-            _paged_kv_update(k, v, k_cache, v_cache, block_table, cache_seqlens, num_pages_per_seq, bsz, kv_append_len,
-                             n_kv_heads, page_size, head_dim)
+            if nvfp4:
+                from ...cache.nvfp4 import _nvfp4_quant_append_kernel   # lazy: cache.nvfp4 imports this module in stage_range
+                _nvfp4_quant_append_kernel[(bsz * kv_append_len,)](
+                    k, v, k_cache, k_scales, v_cache, v_scales, block_table, cache_seqlens,
+                    kv_append_len, block_table.stride(0),
+                    H = n_kv_heads, G = head_dim // 16, PAGE = page_size, num_warps = 4)
+            else:
+                _paged_kv_update(k, v, k_cache, v_cache, block_table, cache_seqlens, num_pages_per_seq, bsz, kv_append_len,
+                                 n_kv_heads, page_size, head_dim)
 
         split_kernel[(programs, num_splits)](
             *args, num_warps = num_warps, num_stages = num_stages,
@@ -3905,4 +4240,120 @@ def fn_triton_paged_attn_prefill_qc(args: AttnArgs) -> torch.Tensor | None:
         n_kv_heads_override=args.num_kv_heads,
         max_kv_len=args.max_kv_len,
         staging_pages=args.staging_pages,
+    )
+
+
+# ---------------------------------------------------------------------------
+# NVFP4 decode lane. dispatch.py routes CacheLayer_nvfp4 short-q calls here only when its
+# _NVFP4_ONLINE_PORT toggle is on (default off until GPU correctness + latency validation
+# pass); until then
+# quantized caches take the staging path (bulk-dequant into an fp16 pool). The lane reads
+# the packed uint8 planes + per-16 E4M3 scales directly (online dequant in the decode
+# tiles, arithmetic lattice decoder above) and quantize-appends new K/V through
+# cache/nvfp4's update kernel. Eligibility is nvfp4_online_supported — the dispatch branch
+# condition must stay inside this surface: the fp8 pool behind the lane has no
+# packed-page fallback, a declined call reaching fn_triton_paged_attn would crash.
+# ---------------------------------------------------------------------------
+
+_nvfp4_lane_stats = {"served": 0, "declined": 0}
+
+
+def nvfp4_lane_stats() -> dict:
+    """Call counters for the NVFP4 decode lane (telemetry: with _NVFP4_ONLINE_PORT on,
+    served > 0 proves the lane is live; declined counts route misses)."""
+    return dict(_nvfp4_lane_stats)
+
+
+def nvfp4_online_supported(args: AttnArgs) -> bool:
+    """Capability surface of the NVFP4 decode lane; the single source of truth shared with
+    dispatch.py's online branch."""
+    if args.k_cache is None or args.v_cache is None:
+        return False
+    if args.k_cache.dtype != torch.uint8 or args.v_cache.dtype != torch.uint8:
+        return False
+    if args.k_scales is None or args.v_scales is None:
+        return False
+    if args.q_cache is not None:
+        return False
+    if args.q.dtype != torch.float16 or args.is_varlen():
+        return False
+    if args.q_len > 16 or args.dim > 512 or args.dim % 32 != 0:
+        return False
+    g = args.dim // 16
+    if g & (g - 1):
+        # the quant-append kernel tiles scale columns with tl.arange(0, G): G must be a power of two
+        return False
+    if args.k is not None:
+        if not args.k.is_contiguous() or not args.v.is_contiguous():
+            return False
+        if args.k.dtype not in (torch.float16, torch.bfloat16) or args.v.dtype != args.k.dtype:
+            return False
+    if args.sinks is not None and args.sinks.dim() == 3 and args.q_len > 1 and not _HAS_GATHER:
+        return False
+    return True
+
+
+def fn_nvfp4_paged_decode(args: AttnArgs) -> torch.Tensor | None:
+    if not nvfp4_online_supported(args):
+        _nvfp4_lane_stats["declined"] += 1
+        return None
+    _nvfp4_lane_stats["served"] += 1
+    if args.non_causal_spans:
+        # Quantize-append the whole chunk once (rows [cs, cs+q_len)), then one pure-read pass
+        # per span — same decomposition as get_non_causal_span_arglist's quant-direct branch:
+        # span (a, b) reads up to kv position cache_seqlens + b, rows past b sit above the
+        # derived length and are never touched.
+        from ...cache.nvfp4 import _nvfp4_quant_append_kernel
+        if args.k is not None:
+            bsz = args.q.shape[0]
+            _nvfp4_quant_append_kernel[(bsz * args.q_len,)](
+                args.k, args.v, args.k_cache, args.k_scales, args.v_cache, args.v_scales,
+                args.block_table, args.cache_seqlens, args.q_len, args.block_table.stride(0),
+                H = args.num_kv_heads, G = args.dim // 16, PAGE = args.k_cache.shape[1], num_warps = 4)
+        outs = []
+        for span in args.non_causal_spans:
+            a, b, nc = span[:3]
+            l = b - a
+            window_size = (
+                (max(args.window_size, l + (span[3] if len(span) > 3 else 0)), l - 1 if nc else 0)
+                if args.window_size is not None and args.window_size > 0 and nc else
+                args.get_window_size()
+            )
+            outs.append(paged_attn_triton_decode(
+                q = args.q[:, a:b].contiguous(),
+                k = None,
+                v = None,
+                k_cache = args.k_cache,
+                v_cache = args.v_cache,
+                block_table = args.block_table,
+                cache_seqlens = args.cache_seqlens + a,
+                causal = not nc,
+                softmax_scale = args.sm_scale,
+                window_size = window_size,
+                softcap = args.softcap,
+                sinks = args.sinks,
+                k_scales = args.k_scales,
+                v_scales = args.v_scales,
+                nvfp4 = True,
+                pre_appended_len = l,
+                max_kv_len = args.max_kv_len,
+            ))
+        return torch.cat(outs, dim = 1)
+    return paged_attn_triton_decode(
+        q = args.q,
+        k = args.k,
+        v = args.v,
+        k_cache = args.k_cache,
+        v_cache = args.v_cache,
+        block_table = args.block_table,
+        cache_seqlens = args.cache_seqlens,
+        causal = args.causal,
+        softmax_scale = args.sm_scale,
+        window_size = args.get_window_size(),
+        softcap = args.softcap,
+        sinks = args.sinks,
+        k_scales = args.k_scales,
+        v_scales = args.v_scales,
+        nvfp4 = True,
+        max_kv_len = args.max_kv_len,
     )

@@ -1,13 +1,15 @@
 import torch
-from ...cache import CacheLayer, Cache, CacheLayer_quant
+from ...cache import CacheLayer, Cache, CacheLayer_quant, CacheLayer_fp8, CacheLayer_nvfp4, CacheLayer_int8sf
 from .common import AttnArgs, AttnFn
 from .bighead_scalar import fn_bighead_scalar_attn
 from .torch import fn_torch_sdpa_fallback_cache, fn_torch_sdpa_fallback_nocache, fn_torch_reference
 from .xformers import fn_xformers_cutlass_fallback_cache, fn_xformers_cutlass_fallback_nocache
 from .triton_paged import (
     _qc_staging,
+    _HAS_GATHER,
     fn_triton_paged_attn,
     fn_triton_paged_attn_longq,
+    fn_nvfp4_paged_decode,
     fn_triton_paged_attn_decode,
     fn_triton_paged_attn_prefill,
     fn_triton_varlen_attn,
@@ -15,6 +17,24 @@ from .triton_paged import (
     fn_triton_paged_attn_prefill_qc,
     fn_triton_attn_nocache,
 )
+
+# Shortest q_len for which the nvfp4 online-dequant paged kernels lose to one bulk page
+# dequant into a staging pool: the per-tile online dequant repeats per q tile and measured
+# 2.2-5x the fp16-cache cost at q_len >= 512 (vault 2026-10-23 prefill decomposition) AND
+# 2.5-5.8x at q_len 17-63 (band sweep 2026-10-24: ctx16k q17 1214us online vs 336us staging,
+# q63 2780us vs 336us; q16 63us online still wins). Below it the dedicated decode/splitdv
+# lanes on packed pages win; the longq tile lane above it loses until the staging crossover.
+_NVFP4_ONLINE_MAX_Q = 17
+
+# Master gate for the NVFP4 online-dequant decode lane (fn_nvfp4_paged_decode reading the
+# packed uint8 planes + E4M3 scales directly). Default OFF: the CPU-side formula tests and
+# compile pass, but GPU correctness + long-context latency validation must pass on a CUDA
+# device before this can ship enabled. With it off, nvfp4 layers take the staging branch
+# below (bulk Triton dequant into an fp16 pool), never handing packed pages to the
+# fp16-only general backends. The conditions in the online elif below must stay a subset of
+# triton_paged.nvfp4_online_supported: the fp8 pool behind the lane has no packed-page
+# fallback, so a call the lane would decline must not be routed into it.
+_NVFP4_ONLINE_PORT = False
 
 # Candidate attn functions in order of preference: the Triton decode/prefill/varlen kernels
 # serve every shape they support (any head_dim <= 512, zero-padded to a power of two), then the
@@ -32,6 +52,16 @@ _fns_triton_fast: list[AttnFn] = [
 _fns_qc: list[AttnFn] = [
     fn_triton_paged_attn_decode_qc,
     fn_triton_paged_attn_prefill_qc,
+]
+
+# NVFP4/FP8 cache layers hand their raw paged tensors (packed uint8 + E4M3 scales for
+# nvfp4, plain fp8 pages for fp8) to the general Triton paged kernels, which append the
+# new K/V in-kernel and dequantize online. Other backends only ever see these modes
+# through full dequantized fp16 copies, so such calls dispatch over these two only
+_fns_fp8: list[AttnFn] = [
+    fn_nvfp4_paged_decode,
+    fn_triton_paged_attn,
+    fn_triton_paged_attn_longq,
 ]
 
 # Calls with per-query logit terms (a relative position bias, per-query sinks: AttnArgs.per_query) only
@@ -129,6 +159,11 @@ def attn_dispatch(
     # kernels when possible: new K/V are quantized into the cache up front and never
     # materialized as full fp16 cache-sized temporaries
     q_cache = None
+    fp8_fast = False
+    int8sf_pre = False  # int8sf wrote the new K/V (quantized) into its pages before attention
+    k_scales = None
+    v_scales = None
+    nvfp4_generic = False
     if cache is not None:
         assert block_table is not None
         assert cache_seqlens is not None
@@ -144,8 +179,78 @@ def attn_dispatch(
             layer.update_kv_direct(cache_seqlens, block_table, k, v, q_len)
             q_cache = layer.get_qkv()
             k_cache, v_cache = None, None
+        elif (
+            _NVFP4_ONLINE_PORT and
+            isinstance(layer, CacheLayer_nvfp4) and
+            layer.k is not None and
+            q.dtype == torch.float16 and
+            cu_seqlens is None and
+            q_len < _NVFP4_ONLINE_MAX_Q and
+            layer.k.dtype == torch.uint8 and layer.v.dtype == torch.uint8 and
+            layer.ks is not None and layer.vs is not None and
+            layer.k.shape[3] * 2 == dim and              # packed width must match the head dim
+            dim <= 512 and dim % 32 == 0 and
+            (dim // 16) & (dim // 16 - 1) == 0 and       # quant-append kernel: pow2 scale-group count
+            k.is_contiguous() and v.is_contiguous() and
+            k.dtype in (torch.float16, torch.bfloat16) and v.dtype == k.dtype and
+            not (sinks is not None and sinks.dim() == 3 and q_len > 1 and not _HAS_GATHER)
+        ):
+            # NVFP4 online-dequant path (short q only): new K/V are quantized (E2M1 + E4M3
+            # scale/16) and appended in-kernel by the nvfp4 update kernel; attention reads the
+            # packed pages with per-tile online dequant. That dequant repeats per q tile inside
+            # the kernel and measured 2.2-5x the fp16-cache cost at prefill sizes (a config
+            # sweep showed the tile kernel itself is already optimally configured), so
+            # prefill-size calls fall through to the staging branch below: one bulk Triton
+            # dequant of the used pages into a contiguous fp16 pool, then ordinary fp16 kernels.
+            k_cache, v_cache = layer.k, layer.v
+            k_scales, v_scales = layer.ks, layer.vs
+            fp8_fast = True
+        elif (
+            isinstance(layer, CacheLayer_fp8) and
+            layer.k is not None and
+            q.dtype == torch.float16 and
+            cu_seqlens is None
+        ):
+            # Raw fp8 pages straight into the Triton kernels; new K/V are appended in-kernel
+            # (dtype-aware update kernel), same flow as fp16 caches
+            k_cache, v_cache = layer.k, layer.v
+            fp8_fast = True
+        elif (
+            isinstance(layer, CacheLayer_int8sf) and
+            layer.k is not None and
+            cu_seqlens is None
+        ):
+            # Scale-free INT8 cache: quantize-on-write the new K/V into the int8 pages first,
+            # then hand the generic fp16 backends dequantized copies of the full pages (same
+            # fp16 semantics as CacheLayer_fp16.get_kv; int8 pages are not consumable by the
+            # fp16 kernels). The pre-write already carries the appended rows, so the
+            # post-attention write-back is suppressed via int8sf_pre.
+            if k is not None:
+                layer.update_kv(cache_seqlens, block_table, k, v, q_len)
+            k_cache, v_cache = layer.get_kv(cache_seqlens, block_table, window_size if window_size is not None else -1)
+            int8sf_pre = True
         else:
             k_cache, v_cache = layer.get_kv(cache_seqlens, block_table, window_size if window_size is not None else -1)
+            if isinstance(layer, CacheLayer_fp8) and k_cache is not None:
+                # No Triton fast path: give the generic backends dequantized fp16 copies. They
+                # append the new K/V into these temporaries; the post-hook writes fp8 pages back
+                k_cache = k_cache.to(torch.half)
+                v_cache = v_cache.to(torch.half)
+            elif isinstance(layer, CacheLayer_nvfp4) and k_cache is not None:
+                # Bounded staging: pre-write quantizes the new K/V into the pages, then only the
+                # used pages are dequantized into a contiguous staging pool. The generic backends
+                # get the pool-shaped coherent triple (k_stage, v_stage, bt_stage); the post-hook
+                # is suppressed since the pages already carry the appended rows. q is cast at the
+                # edge: the downstream fp16-only gates were the hard crash for bf16-engine mode
+                nvfp4_generic = True
+                if q.dtype != torch.float16:
+                    q = q.half()
+                if k is not None and k.dtype != torch.float16:
+                    k = k.half()
+                if v is not None and v.dtype != torch.float16:
+                    v = v.half()
+                layer.update_kv(cache_seqlens, block_table, k, v, q_len)
+                k_cache, v_cache, block_table = layer.stage_range(cache_seqlens, block_table, q_len)
     else:
         k_cache, v_cache = None, None
 
@@ -172,14 +277,27 @@ def attn_dispatch(
         window_right = window_right,
         sink_key0 = sink_key0,
         staging_pages = staging_pages,
+        k_scales = k_scales,
+        v_scales = v_scales,
         rel_bias = rel_bias,
     )
     # Quant-direct calls select among the qc-aware backends only; a separate hint slot keeps a function that
     # won a cache-less or fp16-cache call from being retried on quant-direct arguments (it cannot see q_cache
     # and would accept them as cache-less)
-    candidates = _fns_qc if q_cache is not None else attn_fns
-    hint_key = "fn_qc" if q_cache is not None else "fn"
-    if args.per_query():
+    if fp8_fast:
+        candidates = _fns_fp8
+        hint_key = "fn_fp8"
+    elif q_cache is not None:
+        candidates = _fns_qc
+        hint_key = "fn_qc"
+    else:
+        candidates = attn_fns
+        hint_key = "fn"
+    # Per-query logit terms override the ordinary candidate pools: any backend that does not
+    # take rel_bias/per-query sinks would silently drop them. The fp8_fast pool keeps the
+    # fork's dispatch (its kernels are the only ones that see the raw quantized pages;
+    # rel_bias on a quantized cache is boot-judged, fork behaviour preserved)
+    if args.per_query() and not fp8_fast:
         candidates, hint_key = (_fns_per_query_qc, "fn_pq_qc") if q_cache is not None else (_fns_per_query, "fn_pq")
 
     # Retry the backend that matched last time for this caller before scanning the full list.
@@ -199,8 +317,10 @@ def attn_dispatch(
         if dispatch_cache is not None:
             dispatch_cache[hint_key] = fn
 
-    # Update cache (quant-direct mode already wrote the new K/V before the attention call)
-    if cache is not None and q_cache is None:
+    # Update cache (quant-direct mode wrote the new K/V before the attention call; the
+    # nvfp4/fp8 Triton mode appended them in-kernel during it; int8sf quantized them into
+    # its pages in the pre-write above)
+    if cache is not None and q_cache is None and not fp8_fast and not nvfp4_generic and not int8sf_pre:
         if isinstance(cache, CacheLayer):
             cache.update_kv(cache_seqlens, block_table, k_cache, v_cache, q_len)
         elif isinstance(cache, Cache):

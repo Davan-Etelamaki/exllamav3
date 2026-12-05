@@ -695,11 +695,15 @@ class Attention(Module):
         bsz, q_len, dim = x.shape
         x_in = (x, x)
 
-        if self.multi_qkv is not None and bsz * q_len <= 32:
+        if self.multi_qkv is not None and bsz * q_len <= 32 and not (
+            self.q_proj.lora_perpass or self.k_proj.lora_perpass
+            or (self.v_proj is not None and self.v_proj.lora_perpass)
+            or (self.g_proj is not None and self.g_proj.lora_perpass)
+        ):
             q, k, v, g = self.project_qkv_sliced(x, bsz, q_len)
             return self.finish_qkv(q, k, v, g, bsz, q_len, params, x_in)
 
-        if self.multi_qg is None or bsz * q_len > 32:
+        if self.multi_qg is None or bsz * q_len > 32 or self.q_proj.lora_perpass or (self.g_proj is not None and self.g_proj.lora_perpass):
             q = self.q_proj.forward(x, params)
             if self.interleaved_gate:
                 if self.head_dim % 8 == 0 and q.dtype == torch.half:
@@ -747,7 +751,7 @@ class Attention(Module):
             q = qg[0].view(bsz, q_len, self.num_q_heads * self.head_dim)
             g = qg[1].view(bsz, q_len, self.num_q_heads * self.head_dim)
 
-        if self.multi_kv is None or bsz * q_len > 32:
+        if self.multi_kv is None or bsz * q_len > 32 or self.k_proj.lora_perpass or (self.v_proj is not None and self.v_proj.lora_perpass):
             k = self.k_proj.forward(x, params)
             v = self.v_proj.forward(x, params) if not self.use_k_as_v else k
 
@@ -1036,6 +1040,15 @@ class Attention(Module):
         replayed as one CUDA graph after warmup). Returns the block output, or None when the
         call must take the regular python path.
         """
+        # NESTED-CAPTURE GUARD: this path owns its own CUDA graph, so entering it
+        # while an OUTER stream capture is in flight (whole-forward fwd_graph, dflash drafter
+        # graph) records a nested capture and the driver aborts the outer graph — the exact
+        # terminal class that killed lever-O (evidence/2026-12-02-decode150/WJ1/REPORT.md:93:
+        # bc_attn.step→bc_swa_step→decode_flash_attn, "operation not permitted when stream is
+        # capturing", captured=0 replay=0). Declining is always safe: the eager python path
+        # below is what every pre-BC deployment ran inside those captures.
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            return None
         from ..cache import CacheLayer
 
         # Separate query, key and value inputs: the first is the query input
@@ -1070,12 +1083,20 @@ class Attention(Module):
 
     def cache_layer_type(self, default, kwargs: dict):
         """QSA modules need the indexer side planes on their cache layer: map the requested
-        K/V layer type to its planes-carrying variant (fp16 or quantized)."""
+        K/V layer type to its planes-carrying variant (fp16, int-quant, NVFP4 or FP8)."""
         if self.qsa_indexer is None:
             return default, kwargs
         from ..cache.fp16 import CacheLayer_fp16
         from ..cache.quant import CacheLayer_quant
-        from ..cache.qsa import CacheLayer_qsa, CacheLayer_qsa_quant
+        from ..cache.nvfp4 import CacheLayer_nvfp4
+        from ..cache.fp8 import CacheLayer_fp8
+        from ..cache.qsa import (
+            CacheLayer_qsa, CacheLayer_qsa_quant, CacheLayer_qsa_nvfp4, CacheLayer_qsa_fp8,
+        )
+        if issubclass(default, CacheLayer_nvfp4):
+            return CacheLayer_qsa_nvfp4, kwargs
+        if issubclass(default, CacheLayer_fp8):
+            return CacheLayer_qsa_fp8, kwargs
         if issubclass(default, CacheLayer_quant):
             return CacheLayer_qsa_quant, kwargs
         assert issubclass(default, CacheLayer_fp16), \
@@ -1091,11 +1112,13 @@ class Attention(Module):
         cache = params.get("cache")
         if cache is None:
             return None
-        from ..cache import CacheLayer, CacheLayer_quant
+        from ..cache import CacheLayer, CacheLayer_quant, CacheLayer_nvfp4, CacheLayer_fp8
         from ..cache.qsa import QSAPlanes
         layer = cache if isinstance(cache, CacheLayer) else \
             cache.layers[self.layer_idx, params.get("layer_instance") or 0]
-        quant = isinstance(layer, CacheLayer_quant)
+        # packed-format check: siblings not subclasses (see qsa_indexer.sparse_attend); nvfp4/fp8
+        # layers must be measured and zeroed through their packed arms, not treated as fp16
+        quant = isinstance(layer, (CacheLayer_quant, CacheLayer_nvfp4, CacheLayer_fp8))
         return layer, quant
 
     def autosplit_prepare(self, params):
@@ -1131,6 +1154,7 @@ class Attention(Module):
         if found is None:
             return
         layer, quant = found
+        from ..cache import CacheLayer_quant
         from ..cache.qsa import QSAPlanes
 
         # Quantized cache, unbounded prefill: the two-pass prefill stages the referenced window
@@ -1139,7 +1163,9 @@ class Attention(Module):
         # other prefill chunk, and it always touches the accumulator of the sliced (wider-window)
         # form too, so the budget holds whichever chunk shape the loader measures with. QSA
         # bounds its dense prefill and stages a small window; MLA/DSA caches have their own measure
-        if quant and not isinstance(layer, QSAPlanes) and self.qsa_indexer is None:
+        # The staging transient is the INT-quant layout (token_dim); nvfp4/fp8 packed layers
+        # are measured through their packed arms below, never here.
+        if isinstance(layer, CacheLayer_quant) and not isinstance(layer, QSAPlanes) and self.qsa_indexer is None:
             from .attention_fn.triton_paged import _qc_staging, _qc_staging_pages
             if _qc_staging == 1:
                 shape = (_qc_staging_pages, PAGE_SIZE, layer.token_dim)
@@ -1160,11 +1186,21 @@ class Attention(Module):
         chunk = params["batch_shape"][1]
         # Sparse prefill at maximum context. Synthetic state: every block-table entry aliases
         # page 0, zeroed so the math stays finite
-        num_pages = (layer.qk if quant else layer.k).shape[0]
+        # Layout selection is by CONCRETE cache class, never the broad `quant` flag:
+        # qk/qv/sk/sv exist only on the int-quant layer; nvfp4/fp8 packed layers carry
+        # k/v (+ ks/vs scales). Reading qk on an nvfp4 layer is the boot AttributeError.
+        int_quant = isinstance(layer, CacheLayer_quant)
+        num_pages = (layer.qk if int_quant else layer.k).shape[0]
         t_syn = num_pages * PAGE_SIZE - chunk
         if t_syn + chunk <= self.qsa_indexer.sparse_threshold():
             return   # cache too small to ever reach the sparse regime
-        for t in ((layer.qk, layer.qv, layer.sk, layer.sv) if quant else (layer.k, layer.v)):
+        if int_quant:
+            tensors = (layer.qk, layer.qv, layer.sk, layer.sv)
+        else:
+            tensors = (layer.k, layer.v)
+            if getattr(layer, "ks", None) is not None:
+                tensors = tensors + (layer.ks, layer.vs)
+        for t in tensors:
             t[0].zero_()
         layer.raw_k[0].zero_()
         layer.pooled[0].zero_()
