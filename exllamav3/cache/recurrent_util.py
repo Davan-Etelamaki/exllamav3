@@ -10,6 +10,15 @@ def _get_slot_tensor(slots: tuple) -> torch.Tensor:
         if len(_slot_tensors) > 4096:
             _slot_tensors.clear()
         t = torch.tensor(list(slots), dtype = torch.int32)
+        # Whole-forward CUDA graph capture records a host->device copy from
+        # this tensor's address (get_for_device capture branch -> host_to_device with
+        # non_blocking, whose pin shim is HIP-only: on CUDA a pageable source raises
+        # "Cannot copy between CPU and CUDA tensors during CUDA graph capture" —
+        # observed via bc_attn.step_extras conv_slots). Interning already gives the
+        # tuple a stable identity; pin the buffer so the recorded source is legal and
+        # replay re-reads the same live values. Eager caching (_static_dev_cache below)
+        # is untouched.
+        t = t.pin_memory()
         t._static_dev_cache = True
         _slot_tensors[slots] = t
     return t

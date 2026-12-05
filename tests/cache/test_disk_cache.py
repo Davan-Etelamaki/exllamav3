@@ -13,6 +13,8 @@ slot size and something to copy. The fingerprint is overridden so no model is ne
 import errno
 import os
 import shutil
+import sqlite3
+import threading
 import time
 from types import SimpleNamespace
 
@@ -20,6 +22,7 @@ import pytest
 import torch
 
 from exllamav3.cache.recurrent import host_pool
+from exllamav3.generator import cpu_cache, disk_cache
 from exllamav3.generator.cpu_cache import CPUPageCache
 from exllamav3.generator.disk_cache import DiskPageCache
 from exllamav3.tokenizer.mm_embedding import FIRST_MM_EMBEDDING_INDEX
@@ -76,7 +79,7 @@ def test_pages_round_trip_through_a_fresh_tier(device, tmp_path):
     tier2.close()
 
 
-def test_prefetch_promotes_asynchronously_and_fetch_waits(device, tmp_path):
+def test_prefetch_promotes_asynchronously_and_fetch_orders_the_restore(device, tmp_path):
     tier, disk, tensor = build(8, device, tmp_path)
     for tag in range(1, 6):
         fill(tensor, tag, float(tag))
@@ -88,18 +91,191 @@ def test_prefetch_promotes_asynchronously_and_fetch_waits(device, tmp_path):
     tier2, disk2, tensor2 = build(8, device, tmp_path)
     disk2.prefetch([phash(t) for t in range(1, 6)], serial = 1)
     # Entries exist from the moment the read is queued, pending or not; the prefetch stops at its in-flight
-    # bound and the allocation promotes the rest itself
+    # bound and the allocation starts the promotion itself for the rest
     queued = sum(phash(t) in tier2 for t in range(1, 6))
     assert 2 <= queued <= 5
     for tag in range(1, 6):
         if phash(tag) not in tier2:
             assert tier2.promote(phash(tag), serial = 20) is not None
         e = tier2.fetch(phash(tag), 0, serial = 20)
-        assert e is not None and e["pending"].is_set()
-        torch.cuda.synchronize()
-        assert torch.all(tensor2[0] == float(tag))
-    disk2.close()
+        assert e is not None and (e["pending"].is_set() or e["gated"]), \
+            "fetch neither waited for the promotion nor ordered the stream behind it"
+    disk2.close()     # the reader pool drains whatever was still reading
+    torch.cuda.synchronize()
+    assert torch.all(tensor2[0] == 5.0), "a restore ordered over a running promotion did not deliver its page"
     tier2.close()
+
+
+def park_readers(disk, held):
+    """Leave the reader pool's tasks unrun, so a promotion provably has not finished while the tier is asked
+    to restore it. The parked tasks are collected in `held` and run by the test when it wants them to land"""
+    disk._readers.submit = held.append
+
+
+def timed_release(held, after = 1.0):
+    """Run the parked tasks from a timer thread. Only a guard: it keeps a tier that insists on waiting for a
+    parked read from hanging the suite, and the test cancels it as soon as the read is released by hand"""
+    timer = threading.Timer(after, lambda: [task() for task in list(held)])
+    timer.daemon = True
+    timer.start()
+    return timer
+
+
+def spy_on_event_waits(monkeypatch):
+    """Replace the Event class the CPU tier builds promotions with, and record every wait entered on it"""
+    waits = []
+    class SpyEvent(threading.Event):
+        def wait(self, timeout = None):
+            waits.append(self)
+            return super().wait(timeout)
+    monkeypatch.setattr(cpu_cache, "threading", SimpleNamespace(Event = SpyEvent))
+    return waits
+
+
+def test_a_restore_of_a_still_reading_promotion_does_not_block_the_request_thread(device, tmp_path, monkeypatch):
+    # The allocation walk must not sit on a promotion's Event: the copy goes onto the stream behind the
+    # reader's flag instead. The reader pool is parked here, so the read provably has not finished at the
+    # moment fetch() returns, and no wait on the promotion's Event may have been entered.
+    tier, disk, tensor = build(8, device, tmp_path)
+    fill(tensor, 1, 1.0)
+    fill(tensor, 2, 2.0)
+    tier.store(page(1, 1), serial = 1)
+    tier.store(page(2, 2), serial = 2)
+    disk.flush()
+    tier.close(); disk.close()
+
+    tier2, disk2, tensor2 = build(8, device, tmp_path)
+    held = []
+    park_readers(disk2, held)
+    waits = spy_on_event_waits(monkeypatch)
+
+    tier2.begin_promote(phash(1), serial = 10)
+    assert held and not tier2.entries[phash(1)]["pending"].is_set()
+    timer = timed_release(held)         # a tier that insists on waiting returns here after 1 s, not never
+    e = tier2.fetch(phash(1), 0, serial = 11)
+    timer.cancel()
+    assert not waits, f"fetch() entered {len(waits)} Event.wait() on a parked read instead of gating the stream"
+    assert tier2.gate_ok, "promotion flags are not device-addressable, so the gated path is not in use"
+    assert e is not None and e["gated"] and not e["pending"].is_set(), "the promotion was still reading"
+    assert tier2.metrics["gated_restores"] == 1
+
+    for task in list(held):
+        task()                          # the read lands and publishes the slot's flag line
+    torch.cuda.synchronize()
+    assert torch.all(tensor2[0] == 1.0), "the bytes the stream waited for did not arrive in the page"
+
+    # Its metadata still arrives late, at the walk's settle step: the token ids come with the read
+    applied = []
+    tier2.begin_promote(phash(2), serial = 16)
+    timer = timed_release(held)
+    e2 = tier2.fetch(phash(2), 1, serial = 17, apply = applied.append)
+    timer.cancel()
+    assert e2["gated"] and not applied and len(tier2._gated) == 1, "the metadata step ran before the read"
+    for task in list(held):
+        task()
+    tier2.settle_restores()
+    assert applied == [e2] and not tier2._gated
+    assert torch.equal(e2["tokens"], torch.full((PAGE_SIZE,), 2, dtype = torch.long))
+    torch.cuda.synchronize()
+    assert torch.all(tensor2[1] == 2.0)
+    assert tier2.metrics["restore_waits"] == 0, "the settle step waited although the reads had landed"
+    disk2.close(); tier2.close()
+
+
+def test_a_gated_restore_leaves_the_slot_stream_bookkeeping(device, tmp_path, monkeypatch):
+    # Ordering a restore over a running promotion must not skip the slot's copy events: they are what the
+    # next tenant of that slot waits on before it writes the slab again (see submit_promotion's wait_events)
+    tier, disk, tensor = build(8, device, tmp_path)
+    fill(tensor, 1, 1.0)
+    fill(tensor, 2, 2.0)
+    tier.store(page(1, 1), serial = 1)
+    tier.store(page(2, 2), serial = 2)
+    disk.flush()
+    tier.close(); disk.close()
+
+    tier2, disk2, tensor2 = build(8, device, tmp_path)
+    assert tier2.gate_ok
+    held = []
+    park_readers(disk2, held)
+
+    tier2.begin_promote(phash(1), serial = 10)
+    timer = timed_release(held)
+    e = tier2.fetch(phash(1), 0, serial = 11)
+    timer.cancel()
+    assert e["gated"]
+    slot = e["slot"]
+    assert tier2.slot_events.get(slot), "the gated restore recorded no stream events for its slot"
+    assert all(isinstance(ev, torch.cuda.Event) for ev in tier2.slot_events[slot])
+
+    for task in list(held):
+        task()
+    torch.cuda.synchronize()
+    assert torch.all(tensor2[0] == 1.0)
+
+    # The next promotion of this slot has to be handed exactly those events
+    handed = []
+    real_submit = disk2.submit_promotion
+    def spy(phash_, slot_, done, wait_events = ()):
+        handed.append(wait_events)
+        return real_submit(phash_, slot_, done, wait_events)
+    monkeypatch.setattr(disk2, "submit_promotion", spy)
+    tier2.free_slots.append(slot)
+    tier2.begin_promote(phash(2), serial = 12)
+    assert handed and handed[0], "the slot's next promotion was not handed the restore's stream events"
+    assert all(isinstance(ev, torch.cuda.Event) for ev in handed[0])
+    disk2.close(); tier2.close()
+
+
+def test_repeated_fetch_of_a_pending_promotion_gates_once(device, tmp_path, monkeypatch):
+    # Two sequences sharing one cached page fetch it twice while its promotion is still reading. Each needs
+    # its own copy, but the stream wait is per slot and stream, not per fetch: repeating it would queue a
+    # wait per page, and forgetting it altogether would let the second copy race the reader.
+    tier, disk, tensor = build(8, device, tmp_path)
+    fill(tensor, 1, 1.0)
+    fill(tensor, 2, 2.0)
+    tier.store(page(1, 1), serial = 1)
+    tier.store(page(2, 2), serial = 2)
+    disk.flush()
+    tier.close(); disk.close()
+
+    tier2, disk2, tensor2 = build(8, device, tmp_path)
+    assert tier2.gate_ok
+    held = []
+    park_readers(disk2, held)
+    waits = spy_on_event_waits(monkeypatch)
+    gated = []
+    real_wait = cpu_cache.ext.exl3_moe_flag_wait
+    def spy(flag, value, abort):
+        gated.append((flag, value))
+        return real_wait(flag, value, abort)
+    monkeypatch.setattr(cpu_cache.ext, "exl3_moe_flag_wait", spy)
+
+    tier2.begin_promote(phash(1), serial = 10)
+    timer = timed_release(held)
+    first = tier2.fetch(phash(1), 0, serial = 11)
+    second = tier2.fetch(phash(1), 1, serial = 12)
+    timer.cancel()
+    assert first is second and second["gated"]
+    assert len(gated) == 1, f"one pending promotion was gated {len(gated)} times"
+    assert not waits and tier2.metrics["gated_restores"] == 2 and tier2.metrics["restores"] == 2
+    assert len(tier2.slot_events[first["slot"]]) == len(tier2._devices)
+
+    for task in list(held):
+        task()
+    torch.cuda.synchronize()
+    assert torch.all(tensor2[0] == 1.0) and torch.all(tensor2[1] == 1.0)
+
+    # A second promotion waits on its own line, with a higher sequence
+    tier2.begin_promote(phash(2), serial = 13)
+    timer = timed_release(held)
+    tier2.fetch(phash(2), 2, serial = 14)
+    timer.cancel()
+    assert len(gated) == 2 and gated[1][0] != gated[0][0] and gated[1][1] > gated[0][1]
+    for task in list(held):
+        task()                    # let the last promotion land before the tier tears down
+    torch.cuda.synchronize()
+    assert torch.all(tensor2[2] == 2.0), "the second gated restore did not deliver its page"
+    disk2.close(); tier2.close()
 
 
 def test_a_slot_with_a_queued_write_is_not_recycled(device, tmp_path):
@@ -252,7 +428,9 @@ def test_pages_and_checkpoints_of_another_process_are_adopted_without_a_reopen(d
         if phash(tag) not in tier_b:
             assert tier_b.promote(phash(tag), serial = 20) is not None
         e = tier_b.fetch(phash(tag), 0, serial = 20)
-        assert e is not None and e["pending"].is_set()
+        assert e is not None and (e["pending"].is_set() or e["gated"]), \
+            "fetch neither waited for the promotion nor ordered the stream behind it"
+        e["pending"].wait()     # what the allocation walk's settle step does before it counts the page
         torch.cuda.synchronize()
         assert torch.all(tensor_b[0] == float(tag))
 
@@ -275,17 +453,19 @@ def test_root_budget_evicts_least_recently_used_sibling_directories(device, tmp_
     tier_a, disk_a, _ = build(8, device, tmp_path, disk_size = 1 << 40, fingerprint = "aaaa")
     for tag in range(1, 5):
         tier_a.store(page(tag, tag), serial = tag)
-    disk_a.flush(); size_a = disk_a.total_size; disk_a.close(); tier_a.close()
+    disk_a.flush(); disk_a.close(); tier_a.close()
+    size_a = DiskPageCache._dir_size(disk_a.dir)          # what the root budget charges this directory
     os.utime(os.path.join(disk_a.dir, "index.sqlite"), (1, 1))     # used long ago
 
     tier_b, disk_b, _ = build(8, device, tmp_path, disk_size = 1 << 40, fingerprint = "bbbb")
     for tag in range(1, 5):
         tier_b.store(page(tag, tag), serial = tag)
-    disk_b.flush(); size_b = disk_b.total_size; disk_b.close(); tier_b.close()
-    dir_size_b = DiskPageCache._dir_size(disk_b.dir)      # pages plus the index files, which count too
+    disk_b.flush(); disk_b.close(); tier_b.close()
+    size_b = DiskPageCache._dir_size(disk_b.dir)          # pages plus the index files, which count too
+    dir_size_b = size_b
 
-    # Room for about two directories' worth of pages, not three
-    tier_c, disk_c, _ = build(8, device, tmp_path, disk_size = size_a + size_b + size_b // 2, fingerprint = "cccc")
+    # Room for about one and a half directories, not two
+    tier_c, disk_c, _ = build(8, device, tmp_path, disk_size = size_b + size_b // 2, fingerprint = "cccc")
     assert not os.path.isdir(disk_a.dir), "oldest sibling should have been removed"
     assert os.path.isdir(disk_b.dir), "more recently used sibling should survive"
     assert disk_c.max_size == disk_c.root_size - dir_size_b
@@ -557,17 +737,18 @@ def test_model_identity_sees_new_weights_with_the_same_header(tmp_path):
 
 def test_a_damaged_page_file_fails_the_checksum(device, tmp_path):
     # The file gets its full size before the image is written, so a crash can leave a file of correct size
-    # with zeros in place of data. The checksum must find this.
+    # with zeros in place of data. The checksum must find this. In the segment store the image lives inside
+    # the segment file: the page's record is what gets damaged.
     tier, disk, tensor = build(4, device, tmp_path)
     fill(tensor, 1, 1.0)
     tier.store(page(1, 1), serial = 1)
     disk.flush()
-    path = disk._page_path(phash(1))
+    seg_id, rec_off, hdr_pad = disk.page_seg[phash(1)]
+    path = disk._seg_path(seg_id)
     disk.close()
     tier.close()
-    size = os.path.getsize(path)
     with open(path, "r+b") as f:
-        f.seek(size - 64)
+        f.seek(rec_off + hdr_pad + 64)                  # 64 bytes into the record's page image
         f.write(b"\xff" * 16)
 
     tier2, disk2, tensor2 = build(4, device, tmp_path)
@@ -707,9 +888,9 @@ def test_root_budget_reclaims_least_recently_used_pages_of_a_live_sibling(device
     tier_b.store(page(12, 12 % NUM_PAGES), serial = 12)
     disk_b.flush()
     assert disk_b.has_page(phash(12))
-    # A lost its tail, never its root; the files and the index rows went together
-    assert not os.path.exists(disk_a._page_path(phash(4)))
-    assert os.path.exists(disk_a._page_path(phash(1)))
+    # A lost its tail, never its root; record and index row went together: the taken page cannot be read
+    # anymore (the freed record answers as a miss), the root's page reads back
+    assert disk_a.read_page_into(phash(1), None) is not None
     assert disk_a.has_page(phash(4))                                # A's mirror has not noticed yet
     assert disk_a.read_page_into(phash(4), None) is None            # ... and drops it when the read misses
     assert not disk_a.has_page(phash(4))
@@ -718,6 +899,7 @@ def test_root_budget_reclaims_least_recently_used_pages_of_a_live_sibling(device
     # Reopened, A's index agrees with its files
     tier_a2, disk_a2, _ = build(8, device, tmp_path, disk_size = root, fingerprint = "aaaa")
     assert not disk_a2.has_page(phash(4)) and disk_a2.has_page(phash(1))
+    assert phash(4) not in disk_a2.page_seg                         # a rescan must not resurrect the taken page
     disk_a2.close(); tier_a2.close()
 
 
@@ -737,7 +919,8 @@ def test_new_directory_takes_the_siblings_older_space_before_its_own(device, tmp
     disk_a.flush()
     disk_a.close(); tier_a.close()
     time.sleep(0.01)
-    page_bytes = disk_a.image_size + 512
+    # What one page reserves in the tier's accounting (same currency the tier budgets in)
+    page_bytes = 8 + 8 + 256 + PAGE_SIZE * 8 + disk_a.image_size
     root = DiskPageCache._dir_size(disk_a.dir) + 2 * page_bytes
     tier_b, disk_b, _ = build(8, device, tmp_path, disk_size = root, fingerprint = "bbbb")
     assert disk_b._sibling_oldest is not None
@@ -747,7 +930,9 @@ def test_new_directory_takes_the_siblings_older_space_before_its_own(device, tmp
         disk_b.flush()
     assert all(disk_b.has_page(phash(t)) for t in range(11, 15))
     assert disk_b.metrics["evictions"] == 0 and disk_b.metrics.get("pages_reclaimed", 0) >= 2
-    assert not os.path.exists(disk_a._page_path(phash(4))) and os.path.exists(disk_a._page_path(phash(1)))
+    # the reclaimed page cannot be read anymore, the root's page reads back (segment reality: there is
+    # no per-page file to watch, the record is what went)
+    assert disk_a.read_page_into(phash(4), None) is None and disk_a.read_page_into(phash(1), None) is not None
     # Back within the root once the reclaims have run
     assert disk_b.total_size <= disk_b.max_size
     disk_b.close(); tier_b.close()
@@ -776,7 +961,7 @@ def test_directory_evicts_its_own_entries_when_the_siblings_hold_newer_ones(devi
     assert disk_b.has_page(phash(13)) and disk_b.metrics["evictions"] >= 1
     assert disk_b.metrics.get("pages_reclaimed", 0) == 0
     assert disk_a.has_page(phash(1)) and disk_a.has_page(phash(2))
-    assert os.path.exists(disk_a._page_path(phash(2)))
+    assert disk_a.read_page_into(phash(2), None) is not None        # A's pages are untouched, records intact
     disk_b.close(); tier_b.close()
     disk_a.close(); tier_a.close()
 
@@ -790,7 +975,9 @@ def test_idle_flush_ends_when_vram_holds_more_pages_than_the_disk_budget(device,
     from exllamav3.generator.generator import Generator
 
     tier, disk, _ = build(4, device, tmp_path, disk_size = 1 << 40)
-    root = 3 * disk.page_file_size + 4096
+    # What one page reserves in the tier's accounting (the test pages carry the small token tensors,
+    # as in the hold-back test). Budget: three pages, plus slack
+    root = 3 * (8 + 8 + 256 + PAGE_SIZE * 8 + disk.image_size) + 4096
     disk.close(); tier.close()
     tier, disk, _ = build(4, device, tmp_path, disk_size = root)
 
@@ -842,6 +1029,162 @@ def test_processes_sharing_a_root_must_agree_on_the_budget(device, tmp_path):
     disk_d.close(); tier_d.close()
 
 
+def test_an_unchanged_checkpoint_re_offer_is_not_written_again(device, tmp_path):
+    # Under flush-on-idle every idle moment re-offers the checkpoints still in RAM. A re-write whose index
+    # row and anchor are unchanged is suppressed: the stash of a given anchor regenerates identical bytes at
+    # the same position, so rewriting it after the tier dropped it only burns NVMe wear. A checkpoint that
+    # moved (new position) is written again.
+    tier, disk, tensor = build(4, device, tmp_path)
+    tier.store(page(1, 1), serial = 1)
+    stashed = {"position": 2048, "checkpoint_size": 4096, "x": torch.ones(16)}
+    assert disk.write_state(phash(1), stashed)
+    disk.flush()
+    writes = disk.metrics["state_writes"]
+    assert writes == 1, "positive control: the first write must be counted before anything can be suppressed"
+    path = disk._state_path(phash(1))
+    assert os.path.exists(path)
+    # The tier drops it (what eviction and prune both do through _drop). The file is really gone: the
+    # suppression below is not a dedup against a surviving entry
+    with disk._lock:
+        disk._drop("state", phash(1))
+    disk.flush()
+    assert not disk.has_state(phash(1)) and not os.path.exists(path)
+    # Re-offered unchanged: same anchor, same position
+    assert not disk.write_state(phash(1), stashed, force = True)
+    assert not disk.note_state(phash(1), stashed)
+    disk.flush()
+    assert disk.metrics["state_writes"] == writes, "an unchanged re-offer wrote a second copy"
+    assert disk.metrics["state_rewrites_suppressed"] == 2
+    # A read of the suppressed entry degrades to the ordinary miss (the allocation falls back to a lower
+    # checkpoint), it does not fail
+    assert disk.read_state(phash(1)) is None
+    # What changed is rewritten: same anchor, new position
+    moved = dict(stashed, position = 6144)
+    assert disk.write_state(phash(1), moved, force = True)
+    disk.flush()
+    assert disk.metrics["state_writes"] == writes + 1 and disk.has_state(phash(1))
+    back = disk.read_state(phash(1))
+    assert back["position"] == 6144 and torch.equal(back["x"], moved["x"])
+    host_pool.give(back)
+    disk.close()
+    tier.close()
+
+
+def test_the_idle_flush_holds_back_pages_the_budget_cannot_keep(device, tmp_path):
+    # The disk tier at its budget share: the idle flush copies its pages into the RAM tier only, instead of
+    # rewriting the disk full of cold pages by evicting resident ones. When room appears again (here: the
+    # share grows), the page is written.
+    from exllamav3.constants import PAGE_SIZE as KV_PAGE_SIZE
+    from exllamav3.generator.generator import Generator
+    tier, disk, _ = build(4, device, tmp_path, disk_size = 1 << 40)
+    # What one page reserves in the tier's accounting (the test pages carry the small token tensors)
+    page_bytes = 8 + 8 + 256 + PAGE_SIZE * 8 + disk.image_size
+    root = 2 * page_bytes + 4096
+    disk.close(); tier.close()
+    tier, disk, _ = build(4, device, tmp_path, disk_size = root)
+
+    def vram_page(tag):
+        p = page(tag, tag % NUM_PAGES)
+        return SimpleNamespace(phash = p.phash, prev_hash = None, page_index = p.page_index, sequence = p.sequence,
+                               persistable = True, kv_position = KV_PAGE_SIZE, access_serial = tag)
+
+    pages = {phash(t): vram_page(t) for t in (1, 2, 3)}
+    gen = Generator.__new__(Generator)
+    gen.disk_page_cache, gen.cpu_page_cache, gen.recurrent_cache = disk, tier, None
+    gen.pagetable = SimpleNamespace(unreferenced_pages = pages, referenced_pages = {}, access_serial = 100)
+    gen.pending_jobs, gen.active_jobs = [], []
+    gen._flush_pass = None
+
+    gen.flush_cache_to_disk()
+    disk.flush()
+    assert disk.metrics["page_writes"] == 2, "the idle flush wrote past its budget"
+    assert disk.has_page(phash(1)) and disk.has_page(phash(2))
+    assert phash(3) in tier and not disk.has_page(phash(3)), "the over-budget page displaced a resident one"
+    assert not gen.has_idle_work()
+    # Room came back: the next offer is written
+    disk.max_size += 4 * (8 + 8 + 256 + PAGE_SIZE * 8 + disk.image_size)
+    pages[phash(4)] = vram_page(4)
+    gen.flush_cache_to_disk()
+    disk.flush()
+    assert disk.metrics["page_writes"] == 3 and disk.has_page(phash(4))
+    disk.close(); tier.close()
+
+
+def row_access(disk, ph) -> int:
+    """last_access of a page's index row, as another process (or a reclaiming sibling) sees it"""
+    conn = sqlite3.connect(os.path.join(disk.dir, "index.sqlite"))
+    try:
+        return conn.execute("SELECT last_access FROM pages WHERE phash = ?", (ph,)).fetchone()[0]
+    finally:
+        conn.close()
+
+
+def test_a_hit_on_a_resident_entry_refreshes_the_mirror_recency(device, tmp_path, monkeypatch):
+    # Recency feedback from the pool: _touch runs on the disk READ paths only (read_page_into,
+    # _read_seg_page, _poll_tp_waits, read_state), so a page the tier served over and over kept the
+    # last_access of its write and reclaim could pick the busiest page as its least-recently-used victim.
+    # The mirror must follow a hit immediately, since it is what _build_order evicts from; the index row
+    # follows it at most once per _TOUCH_INTERVAL, because a hit happens on every restored page.
+    tier, disk, tensor = build(4, device, tmp_path)
+    prev = None
+    for tag in range(1, 4):
+        tier.store(page(tag, tag, prev), serial = tag)
+        prev = phash(tag)
+    disk.flush()
+    assert disk.metrics["page_writes"] == 3 and len(disk) == 3
+
+    hot = phash(2)
+    written = disk.pages[hot]["last_access"]
+    assert row_access(disk, hot) == written     # the row carries the write's stamp
+    for serial in range(10, 15):
+        assert hot in tier, "the page left the CPU tier, so this is no longer a hit"
+        tier.fetch(hot, 0, serial = serial)
+    torch.cuda.synchronize()
+    assert disk.metrics["page_reads"] == 0, "the refresh came from a disk read, not from the hit"
+    assert disk.pages[hot]["last_access"] > written, \
+        "a hit on a resident CPU-pool entry never refreshed the mirror's recency"
+    disk.flush()
+    assert row_access(disk, hot) == written, "every tier hit rewrote the index row instead of coalescing"
+    # Past the coalescing window the row catches up with the mirror
+    monkeypatch.setattr(disk_cache, "_TOUCH_INTERVAL", 0)
+    tier.fetch(hot, 0, serial = 20)
+    disk.flush()
+    assert row_access(disk, hot) == disk.pages[hot]["last_access"]
+    disk.close(); tier.close()
+
+
+def test_a_chain_the_tier_serves_over_and_over_survives_while_a_cold_one_pays(device, tmp_path):
+    # The same feedback, where it costs: the tree policy takes the tail of the chain whose ROOT is least
+    # recently used. Chain A is written first, so at base its pages are the oldest of the tier and A's tail
+    # pays for the next write even though A is the chain the workload keeps hitting from the pool. With the
+    # hits feeding back, B — which nothing reads — is the least recently used root and gives up its tail.
+    tier, disk, tensor = build(16, device, tmp_path)
+    page_bytes = disk.nominal_page_size(PAGE_SIZE * 8)
+    disk.max_size = 8 * page_bytes      # both chains fit: nothing is evicted while they are written
+    for base in (1, 11):
+        prev = None
+        for tag in range(base, base + 4):
+            tier.store(page(tag, tag % NUM_PAGES, prev), serial = tag)
+            prev = phash(tag)
+    disk.flush()
+    assert len(disk) == 8 and disk.metrics["evictions"] == 0
+
+    for rnd in range(8):
+        for tag in (1, 2, 3, 4):
+            assert phash(tag) in tier
+            tier.fetch(phash(tag), 0, serial = 100 + rnd)
+    torch.cuda.synchronize()
+    assert disk.metrics["page_reads"] == 0
+
+    disk.max_size = 7 * page_bytes      # a page no longer fits: two entries must go
+    tier.store(page(21, 5, None), serial = 200)
+    disk.flush()
+    kept = {h for h in disk.pages}
+    assert disk.metrics["evictions"] == 2
+    assert phash(21) in kept
+    assert phash(14) not in kept and phash(13) not in kept, "the cold chain kept its tail"
+    assert phash(4) in kept and phash(3) in kept, "the chain the tier serves lost its tail to reclaim"
+    disk.close(); tier.close()
 def test_adopt_does_not_take_back_an_entry_whose_delete_is_queued(device, tmp_path):
     # An eviction drops a page from the mirror and queues the delete of its file and index row. A prefetch that
     # asks for the page before the writer gets there must not adopt the row back, and a write of the same page

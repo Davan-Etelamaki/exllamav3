@@ -39,7 +39,7 @@ SLOT_BLOCKS = 1
 NUM_PREV = 2
 
 # Decode-sized steps run each half of a site as one call (ext.BC_AttnResidual)
-BC_MAX_BSZ = DECODE_MAX_BSZ
+BC_MAX_BSZ = 8
 BC_MAX_QLEN = 16
 BC_MAX_ROWS = 128
 

@@ -22,6 +22,7 @@ class StubJob:
     def __init__(self, name, generating):
         self.name = name
         self.generating = generating
+        self.sequences = []  # read by Generator.iterate (3a0cc165 admission check)
         self.chunks = []   # chunk_size argument of each prefill() call
 
     def is_prefill_done(self):
@@ -38,6 +39,7 @@ def make_generator(jobs, shared_chunk_size = 2048, prefill_cooldown = 0):
     g.draft_cache = None
     g.pending_jobs = []
     g.active_jobs = list(jobs)
+    g.max_batch_size = 16  # read by Generator.iterate (3a0cc165 admission check)
     g.recurrent_cache = None
     g.pipeline = None
     g.draft_model = None

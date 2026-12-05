@@ -39,6 +39,14 @@ class AttnArgs(NamedTuple):
         """Logit terms that vary per query row; only the functions in dispatch._fns_per_query take them"""
         return self.rel_bias is not None or (self.sinks is not None and self.sinks.dim() == 3)
 
+    k_scales: torch.Tensor | None = None   # per-group scales for a quantized k_cache (unused by
+                                        # dispatch: quant-direct calls carry q_cache instead)
+    v_scales: torch.Tensor | None = None   # companion of k_scales
+
+    k_scales: torch.Tensor | None = None   # per-group scales for a quantized k_cache (unused by
+                                        # dispatch: quant-direct calls carry q_cache instead)
+    v_scales: torch.Tensor | None = None   # companion of k_scales
+
     def sanity_check(self):
         # Cache must be paged
         if self.q_cache is not None:

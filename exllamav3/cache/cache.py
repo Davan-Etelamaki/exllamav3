@@ -8,6 +8,10 @@ if TYPE_CHECKING:
     from ..model import Model, Config
     from ..modules import Attention
 import weakref
+import logging
+from .recurrent import mp_cache_recurrent_clear
+
+logger = logging.getLogger(__name__)
 
 class CacheLayer(ABC):
     """
@@ -182,6 +186,13 @@ class Cache:
                 if recurrent_dtype != torch.float and hasattr(ls, "set_state_dtype") and not getattr(layer, "mamba2", False):
                     ls.set_state_dtype(recurrent_dtype)
                 self.recurrent_layers[instance] = ls
+
+        # [GDN-REWIRE] Visit-instance banking plan: metadata over the per-instance state
+        # dicts above (same keys, same construction order). Pure ints; the default eager
+        # path does not consult it, so single-pass models are untouched (regression-pinned
+        # in tests/loop_rewind). PassAware settlement for looped re-passes consumes it.
+        from .loop_rewind import LoopPassPlan
+        self.loop_pass_plan = LoopPassPlan(self.recurrent_layers.keys(), max_batch_size)
 
         # Attach
         self.recurrent_instances = {}
@@ -372,6 +383,21 @@ class Cache:
             raise
 
 
+    def clear_slot(self, slot: int):
+        """
+        Zero the recurrent state of every layer of this cache at `slot`. Used to quarantine a
+        slot whose state construction failed halfway: a freed slot must never re-enter the
+        free_list carrying half-restored tensors, or its next occupant reads state that is not
+        its own: a half-restored slot left in the pool on the KeyError(6,0) path is
+        what motivated the completeness gate.
+        """
+        if not self.model.loaded_tp:
+            for l in self.get_all_recurrent_layers().values():
+                l.clear(slot)
+        else:
+            self.model.tp_dispatch_all(mp_cache_recurrent_clear, (id(self), slot))
+
+
     def new_from_stashed(self, stashed_state, position):
         """
         Allocate a new state from a stashed state
@@ -387,6 +413,10 @@ class Cache:
                 stashed = stashed_state
             )
         except BaseException:
+            # Quarantine before recycle: the failed constructor may have written the slot
+            # halfway; an uncleared slot re-entering free_list carries foreign state.
+            self.clear_slot(handle)
+            logger.debug("cleared slot=%s pos=%s" % (handle, position))
             self.free_list.appendleft(handle)
             raise
 

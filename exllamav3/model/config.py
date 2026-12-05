@@ -28,6 +28,160 @@ class InferParams:
     # Width threshold for enabling MGEMM regardless of bitrate
     mgemm_n_threshold: int = 0
 
+    # Routed-decode tier for block-sparse MoE (Inkling2Loop): a decode-shaped batch goes
+    # through the fused exl3_moe_coop launches (device routing, zero host syncs) instead of
+    # the per-expert python dispatch. True is the served default; False is the control arm
+    # of the fence-3 A/B — one build, both arms, this field the only difference
+    # (exllamav3/exllamav3_ext/moe_group/README.md). Checked per forward call, so both arms
+    # run in one process without a reload
+    moe_coop_decode: bool = True
+
+    # Piecewise CUDA-graph capture of the sliding-window attention body at decode (Inkling 2):
+    # the ring read + per-row attend loop replays from a graph captured per (shared decode
+    # bucket, padded KV extent, recurrent-pool identity) on static input buffers; the append and
+    # the projections stay eager. False (default) is the control arm — the eager python loop,
+    # bit-identical to the served path — and the switch the pilot's A/B turns on, the same seam
+    # moe_coop_decode is for the coop tier (exllamav3/exllamav3_ext/moe_group/README.md). Checked
+    # per call, so both arms run in one process without a reload; capture must still succeed on
+    # the card before True means anything (tests/cpu/inkling_attn_graph_fence.py pins the seams)
+    inkling_attn_graph: bool = False
+
+    # Resident captured graphs per sliding attention layer while inkling_attn_graph is on. Each
+    # graph keeps its private pool alive between rounds (the padded K/V assembly and the fp32
+    # relative-bias temporaries never return to the allocator): 3·rows·cols·kv_heads·head_dim·2 B
+    # + 2·heads·rows·cols·4 B — on the served geometry (kv_heads 8, head_dim 128, heads 24) that is
+    # ≈6.5 MB at rows=1/cols=1024, ≈26 MB at rows=1/cols=4096 and ≈210 MB at rows=8/cols=4096, and
+    # the 4090 has ONE virtual address space for every layer's pools. Default 1 because that is
+    # what the served card affords — measured under system load (wheel 1.6.7-068309adb59db): the engine holds 23.47/23.59 GiB with ~13 MiB free, cap=4 across ~20 sliding
+    # layers reserved ~2.1 GiB of pools (~27 MB per graph, matching the estimate), and the capture
+    # forward's own 20 MiB fp32 allocation died mid-capture. One graph per layer still captures
+    # captures the shape that matters (the hot single-row bucket at the served context), and it is
+    # the only shape that can pay for its pool. Admission is frequency-filtered (below),
+    # LRU-evicted at this cap, and gated by a pre-capture VRAM margin of 2x this estimate
+    # (InklingAttention._sliding_capture): a card with no room logs a vram-margin refusal instead
+    # of fighting an OOM. 0 disables capture even with the switch on.
+    inkling_attn_graph_max_graphs: int = 1
+
+    # Requests a (rows bucket, context bucket, pool identity) key must accumulate since boot
+    # before it qualifies for capture. Decode accrues one request per step per sliding layer, so
+    # 32 is a fraction of a second on a live engine, while a one-off joined batch or a single
+    # context crossing never parks a pool. Re-admission after an eviction is immediate: the
+    # counter never resets.
+    inkling_attn_graph_min_hits: int = 32
+
+    # Key-tiled online-softmax prefill attention (Inkling 2): _attend_one splits the KEY axis as
+    # well as the query axis and folds the running max/sum with a per-chunk fp32 K cast, so no
+    # (h, S, S) fp32 scores/bias plane is ever materialised — the sink seeds the online-softmax
+    # init (m = sink, l = 1, acc = 0) instead of the (S+1) concat, contributing one denominator
+    # term and nothing to the numerator (exact, not approximate). False (default) is the control
+    # arm — the current query-tiled body, bit-identical to the served path — and the switch the
+    # A/B turns on, the same checked-per-call seam inkling_attn_graph is. Rescaling reorders the
+    # exp summation, so True is numerically-equivalent (<=1e-4 abs), NOT bit-identical; the
+    # per-chunk K cast keeps the stack's chunked-cast peak (tests/kernels/attention/
+    # test_keytile_online_softmax_fence.py pins the equivalence, the byte bound, and the rescale)
+    inkling_attn_keytile: bool = False
+
+    # Fused score+bias+mask+softmax epilogue of _attend_one (Inkling 2 global attention). Two
+    # full-width fp32 planes disappear: the (h, tt, S) RELATIVE BIAS — only a rel_extent-wide band
+    # is ever non-zero, because the served path zeroes everything the dist < rel_extent mask
+    # rejects, so the band is now gathered per (query tile, key block) at the point of consumption
+    # and scatter-added into the scores — and the (h, tt, S) SCORES plane, bounded to
+    # (kvh, grp*tt, cols) by the key block, with mask/exp/max/sum applied IN PLACE on it (no -inf
+    # copy, no (S+1) sink concat, no softmax output plane, no fp16 weight copy). Softmax is the
+    # sink-seeded online form; the PV accumulation stays fp32 until after /l, because the
+    # un-normalised partial overflows fp16 (65504) at ~63k keys (fixed for the keytile arm by
+    # 4cb7529a). False (default) is the served body, byte-identical; True is numerically equivalent
+    # (<=1e-4 abs), NOT bit-identical — rescaling reorders the exp summation. Checked per call at
+    # both attend seams, so both arms run in one process without a reload.
+    # tests/cpu/inkling_attn_biasfuse_fence.py pins the equivalence, the band identity, the op/byte
+    # census and the fp16-PV regression.
+    inkling_attn_biasfuse: bool = False
+
+    # Persisting-L2 window over the decode row span (Inkling 2): carve a slice of the GPU's L2 with
+    # cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize) — once per device, at context creation —
+    # and steer one CUDA stream's accesses inside a computed VA range onto that slice with
+    # cudaStreamSetAttribute(accessPolicyWindow): hitProp=Persisting for the rows a decode step
+    # revisits (q/k/v/o projections, its norm/router/PLE rows and the relative-bias band, sized from
+    # the served h/kvh/d/rel_extent, never a remembered constant) and missProp=Streaming, which is
+    # evict-first, for everything else — so the ~32 MB of routed-expert weight reads per decode token
+    # stream through L2 instead of evicting the rows that stay hot. Split by reuse class, as the
+    # same-card Xolotl comparator does; the experts ride the default stream and lose by omission.
+    # The window is a hint, so a card or an address that cannot honour it is refused with an
+    # INKLING-L2WIN DECLINED line and the round runs with ordinary L2 behaviour — never a crash.
+    # False (default) is the served path byte-for-byte: the policy stays unarmed, so neither CUDA
+    # call is issued and no attribute is even queried. Arm per layer at load, apply per decode round
+    # on whatever stream the attention runs on (torch owns stream creation; the current stream is the
+    # handle). tests/cpu/inkling_l2win_fence.py executes the CUDA translation unit against a
+    # recording shim: it pins the call order, the carve clamp, the shape-derived window length and
+    # both refusal paths. The throughput claim is on-card pending.
+    inkling_attn_l2win: bool = False
+
+    # sm_89 flash-prefill attention kernel for Inkling 2 global attention: one hand-written kernel
+    # streams K/V tiles through shared memory (cp.async, 2 pipeline stages when the SM affords them)
+    # and keeps the whole softmax inside tensor-core accumulators, folding the rel_extent-wide
+    # relative-bias band INSIDE its key-tile loop — so the (h, rows, S) fp32 bias plane the shipped
+    # fuse eliminated stays eliminated — and seeding the online softmax from the sink, exactly as
+    # inkling_attn_biasfuse does. P V accumulates in fp16 only within one key tile (FA_BN = 32 keys,
+    # named FA_PV_FP16_KEYS in fa_prefill.cuh) and is then
+    # promoted to the fp32 output partial, which is the bound that keeps the fp16-PV overflow
+    # (65504 at ~63k keys, fixed by 4cb7529a) out of the arm. Tile sizes, stage count and shared
+    # memory are derived from the served shapes and the device's own limits, never a remembered card
+    # figure, and any budget the derivation cannot honour prints INKLING-FLASHDECLINE and lets the
+    # fused path serve the round — refuse, never crash. False (default) is the served path
+    # byte-for-byte: the seam never resolves the arm, so no query, no allocation and no kernel.
+    # True is numerically equivalent, NOT bit-identical (reordered accumulation, fp16 P), and is
+    # gated at runtime by a once-per-layer bounded-diff audit against the fused path
+    # (INKLING-FLASHAUDIT). tests/cpu/inkling_fa_prefill_fence.py compiles and RUNS the production
+    # kernel, launcher and tensor layer against a CPU shim: it pins the derivation, the refusals and
+    # the band-fold numerics, and says plainly that on-card rate is pending.
+    inkling_attn_flashprefill: bool = False
+
+    # Routed-expert WEIGHT RESIDENCE ledger for the Inkling 2 MoE block: True makes
+    # InklingMoE.forward census, every _MOE_EXPERTX_RECENSUS forwards, which device each routed
+    # expert's weight tensors (trellis/suh/svh) live on and whether their addresses moved without
+    # unload, and log INKLING-MOE-EXPERTX every _MOE_EXPERTX_LOG_EVERY forwards. It exists to size
+    # the thing a routed-expert prefetch would have to hide: if the routed weights are already on
+    # the compute device from load onwards, no page-in/HtoD/cache-fetch per selection exists and
+    # the overlap is zero by construction (in the shipped paths: the expert
+    # Linears load onto the device in InklingMoE.load, the coop tier references them by pinned
+    # device pointer, the engine's page tiers carry K/V pages not weights, and the only
+    # host-resident weight mode — pin_linears — is gated to the vision component, while the CPU
+    # expert offload lives in modules/block_sparse_mlp_cpu.py, which this arch does not use).
+    # False (default) is the served path: the ledger is never touched, so the block stays
+    # byte-identical. Checked per call, so both arms run in one process without a reload.
+    # tests/cpu/inkling_moe_expertx_fence.py pins the census, the movement counter, the cadence,
+    # the sync-free/no-alloc armed path and this default.
+    inkling_moe_expert_residency_ledger: bool = False
+
+    # Grouped expert tier for the Inkling 2 MoE in the eager MULTI-TOKEN regime (t > 1, not
+    # capturing): gather, gate/up + softcap-swiglu and down for every routed entry run inside
+    # two ext launches whose rows come from the device order_all; the combine stays one
+    # full-order index_add_ (same per-token sequence as the per-group loop — bit-identical).
+    # False (default) keeps today's python dispatch verbatim; t == 1 and capture never take
+    # this arm (regime seam). Checked per forward call (exllamav3_ext/moe_group/README.md;
+    # fences: tests/cpu/inkling_moe_grouped_fence.py + tests/cpu/moe_fused_dispatch_repro.py)
+    inkling_moe_grouped_ext: bool = False
+
+    # LSA-style two-level prefilter for QSA block selection (modules/lsa_prefilter.py).
+    # Long-context QSA selection scores EVERY visible pooled block per query row
+    # (modules/qsa_indexer.py _select_rows); that scan, not the sparse attention itself,
+    # is the term that grows with the context. True inserts a level-1 pass first: blocks
+    # group into similarity buckets inside window-sized spans, a row scores the bucket
+    # centroids with the SAME per-head ReLU-sum semantics as block_scores, keeps its
+    # lsa_prefilter_top_p buckets, and full block scoring runs only inside them. False
+    # (default) leaves the selection kernels untouched. Checked per call at the eager
+    # selection seams (select_indices / select_indices_paged, batch >= 1), so both arms
+    # run in one process; the graph-decode selection path is unaffected until a fused
+    # kernel variant lands. lsa_prefilter_min_pools: visible blocks below which the
+    # prefilter must not arm (the level-1 pass only pays once its scan saving beats its
+    # own cost); lsa_prefilter_bucket: pooled blocks per level-1 bucket;
+    # lsa_prefilter_top_p: buckets expanded. Selection quality, pooled-plane coverage
+    # and CPU timings are pinned by tests/cpu/lsa_prefilter_fence.py.
+    lsa_prefilter: bool = False
+    lsa_prefilter_bucket: int = 16
+    lsa_prefilter_top_p: int = 256
+    lsa_prefilter_min_pools: int = 2048
+
     def __init__(self):
         # With the int8 GEMV mode (on by default), separate int8 GEMV calls beat the fused MGEMM
         # only when a single matrix is wide enough to fill the GPU on its own (and K is within the
@@ -80,6 +234,15 @@ class InferParams:
         # holding it in system RAM. Works for quantized and unquantized tables. Set before
         # loading the model
         self.embed_stream_from_disk = os.environ.get("EXL3_EMBED_STREAM", "0") != "0"
+        # Looped (recurrent-depth) Qwen3.8-Flash-Next master toggle. Default OFF keeps every
+        # boot on the current single-pass path (defaults are the interface). EXL3_LOOPED_QWEN=1
+        # arms the loop; EXL3_LOOPED_QWEN_PASSES overrides the checkpoint's trained num_passes
+        # (0 = use the checkpoint value); EXL3_LOOPED_QWEN_OVERLAY points at the FP32
+        # ckpt_final.safetensors sidecar, OUTSIDE the pack directory (the loader collects every
+        # .safetensors inside the model dir). Set before loading the model
+        self.looped_qwen = int(os.environ.get("EXL3_LOOPED_QWEN", "0"))
+        self.looped_qwen_passes = int(os.environ.get("EXL3_LOOPED_QWEN_PASSES", "0"))
+        self.looped_qwen_overlay = os.environ.get("EXL3_LOOPED_QWEN_OVERLAY", "")
 
     def use_mgemm(self, K: int, out_features: int, mul1: bool = False, device = None) -> bool:
         # Unfusing only pays when the separate GEMV calls can actually take the int8 path, which
