@@ -1,0 +1,389 @@
+from __future__ import annotations
+import json
+import os
+from typing_extensions import override
+import torch
+from ..model.config import Config
+from ..model.model import Model
+from ..model.loop_cd import outlier_guarded_loopcd_hidden
+from ..modules.module import Module
+
+# Looped / recurrent-depth Qwen3.8-Flash-Next. Engine carrier of the PROVEN
+# reference implementation:
+#   github.com/alesha-pro/Strata @ feat/looped-qwen4exp —
+#   vllm_looped_qwen38/modeling_looped_qwen4_exp.py:824-1000 (loop), :455-545
+#   (per-pass carriers), loop_guards.py:248 (LoopCD-Hidden). Vendored oracle for
+#   tests: tests/loop_parity/_vendor/strata_layers.py.
+# Reference arch strings are accepted VERBATIM: official HF configs
+# (huggingface.co/sliderforthewin & alesha-pro Looped-Qwen3.8-Flash-Next) load with
+# config.json untouched.
+#
+# Conformance mechanics (judged by tests/loop_fin against the vendored oracle):
+#   prelude layers run once -> anchor; core [cs,ce) runs T passes over SHARED
+#   quant weights (reference clones layer shells per pass; we relayer one physical
+#   set through config.layer_map — output-equal improved-deviation, per-pass state
+#   isolation comes from the engine's (layer_idx, layer_instance) state banks,
+#   gated_delta_net.py:1353 / attn.py:1056); per pass p>=1: x = workspace_entry_p
+#   (anchor, m_prev); before each core layer: x = mixer_{p,i}(x, m_prev); pass
+#   outputs captured; after the final pass LoopCD-HIDDEN vs pass-0 output (ref
+#   "first") or pass-(T-2) output (ref "prev"), omega default 0.0 = identity
+#   (published RLVR recipe); coda runs once.
+#   Toggle OFF (EXL3_LOOPED_QWEN unset) -> effective T=1 -> EXACT Qwen4ExpModel
+#   graph and forward (mirrors the reference's own T<=1 passthrough to
+#   super().forward at modeling_looped_qwen4_exp.py:841-852).
+
+KEY_ANCHOR = "loop_anchor"
+KEY_PASS_PREV = "loop_pass_prev"     # output of the previous pass (reference m_prev)
+KEY_PASS_PREV2 = "loop_pass_prev2"   # output of the pass before that (LoopCD ref "prev")
+KEY_M0 = "loop_m0"                   # pass-0 core output (LoopCD ref "first")
+
+
+class Qwen4ExpLoopConfig(Config):
+    arch_string = "LoopedQwen4ExpForCausalLM"
+
+    def __init__(self, directory: str, **kwargs):
+        from .qwen4_exp import Qwen4ExpConfig
+        # Base parse via the stock qwen4_exp config (dims, PLE ids, vision probe).
+        # The stock config hard-asserts its own arch_string; looped checkpoints
+        # carry LoopedQwen* strings, so widen the base check JUST for this
+        # construction, then enforce OUR whitelist below.
+        import json, os
+        with open(os.path.join(directory, "config.json"), "r", encoding="utf8") as fh:
+            raw_arch = (json.load(fh).get("architectures") or ["<missing>"])[0]
+        _orig = Qwen4ExpConfig.arch_string
+        Qwen4ExpConfig.arch_string = raw_arch
+        try:
+            parent = Qwen4ExpConfig(directory, **kwargs)
+        finally:
+            Qwen4ExpConfig.arch_string = _orig
+        self.__dict__.update(parent.__dict__)
+        self.architecture = parent.architecture  # verified against OUR arch_string below
+        assert parent.architecture in ("LoopedQwen4ExpForCausalLM",
+                                       "LoopedQwen4ExpForConditionalGeneration"), \
+            f"Unexpected architecture {parent.architecture} (LoopedQwen arch string required)"
+        self.arch_string = parent.architecture
+        lc = self.read_cfg(dict, ["loop_config", "text_config->loop_config"], {}) or {}
+        self.loop_cfg = dict(lc)
+        self.loop_core_start = int(lc.get("core_start", 0))
+        self.loop_core_end = int(lc.get("core_end", 0))
+        self.loop_passes_train = int(lc.get("num_passes", 1))
+        self.loop_max_passes = int(lc.get("max_passes", 8))
+        self.loop_mode = str(lc.get("mode", "gated_workspace"))
+        self.mixer_rank = int(lc.get("mixer_rank", 128))
+        self.entry_rank = int(lc.get("entry_rank", 128))
+        self.lora_rank = int(lc.get("lora_rank", 16))
+        self.lora_alpha = float(lc.get("lora_alpha", 32.0))
+        self.loop_cd_omega = float(lc.get("loop_cd_omega", 0.0))
+        self.loop_cd_ref = str(lc.get("loop_cd_ref", "prev"))
+        self.loop_cd_rms_match = bool(lc.get("loop_cd_rms_match", True))
+        assert self.loop_mode in ("gated_workspace", "anchor_reset", "residual_refine"), \
+            f"LoopedQwen4Exp: unsupported loop mode {self.loop_mode!r}"
+        # Master toggle; default OFF preserves current behaviour
+        import os
+        self.looped_qwen = int(os.environ.get("EXL3_LOOPED_QWEN", "0"))
+        self.looped_qwen_passes = int(os.environ.get("EXL3_LOOPED_QWEN_PASSES", "0"))
+        self.looped_qwen_overlay = os.environ.get("EXL3_LOOPED_QWEN_OVERLAY", "")
+        self.loop_passes = int(self.looped_qwen_passes) if self.looped_qwen_passes > 0 \
+            else self.loop_passes_train
+        if self.loop_passes > self.loop_max_passes:
+            raise ValueError(f"LoopedQwen4Exp: passes {self.loop_passes} > trained "
+                             f"max_passes {self.loop_max_passes} (reference clamp; "
+                             f"trained T={self.loop_passes_train})")
+        self.loop_enabled = (bool(self.looped_qwen) and self.loop_passes > 1
+                             and 0 <= self.loop_core_start < self.loop_core_end <= self.num_hidden_layers)
+        # Mirror onto config at boot: the tabbyAPI /admin/loop_count probe (and the
+        # mid-loop guards below) read config.loop_enabled, and set_loop_passes only
+        # writes the config copy — a boot that never mirrors it reports "not a
+        # loop-enabled boot" and refuses the toggle even on a fully looped model.
+        self.config.loop_enabled = self.loop_enabled
+        # Reference hard constraint: every PLE layer lives in the prelude (a PLE
+        # inside the loop would re-hash n-grams per pass). ple_layer_ids are 1-based.
+        ple0 = [pid - 1 for pid in self.ple_layer_ids]
+        if self.loop_enabled:
+            bad = sorted(l for l in ple0 if l >= self.loop_core_start)
+            assert not bad, \
+                f"LoopedQwen4Exp: PLE layer(s) {bad} must precede core_start={self.loop_core_start}"
+        # layer_map is installed by the model only in the looped build; base-init
+        # must see the unmapped graph
+        self.layer_map = None
+        self.layer_map_str = None
+
+    def loop_layer_spans(self):
+        return self.loop_core_start, self.loop_core_end, self.loop_passes
+
+
+class Qwen4ExpLoopModel(Model):
+    config_class = None  # bound per variant below
+
+    def __init__(self, config, **kwargs):
+        from .qwen4_exp import Qwen4ExpModel
+        # Build through the STOCK qwen4_exp model (module graph + key wiring),
+        # then splice the loop seam. Toggle-off leaves the graph untouched.
+        tmp = Qwen4ExpModel.__new__(Qwen4ExpModel)
+        Qwen4ExpModel.__init__(tmp, config, **kwargs)
+        self.__dict__.update(tmp.__dict__)
+        self.loop_aux = []
+        self.overlay_loaded = False
+        if not getattr(config, "loop_enabled", False):
+            return
+        self._build_loop_seam(config)
+
+    def _seam_module(self, name: str, c):
+        if name == "anchor":
+            return LoopSeamModule("loop.anchor", "cap", key_slot=KEY_ANCHOR)
+        if name.startswith("entry"):
+            return LoopSeamModule(f"loop.{name}", "entry", mode=c.loop_mode)
+        if name.startswith("mixer"):
+            return LoopSeamModule(f"loop.{name}", "mixer")
+        if name.startswith("cap"):
+            return LoopSeamModule(f"loop.{name}", "cap", first=(name == "cap0"))
+        if name == "cd":
+            m = LoopSeamModule("loop.cd", "loopcd")
+            m.cd_omega = c.loop_cd_omega
+            m.cd_ref = c.loop_cd_ref
+            m.cd_rms_match = c.loop_cd_rms_match
+            return m
+        raise RuntimeError(f"LoopedQwen4Exp: unknown seam {name!r}")
+
+    def _build_loop_seam(self, c):
+        cs, ce, T = c.loop_layer_spans()
+        n = c.num_hidden_layers
+        blocks, ples, head, tail = {}, {}, [], []
+        for m in self.modules:
+            li = m.layer_idx
+            if li is None or li < 0:
+                (head if not blocks else tail).append(m)
+                if li is not None and li < 0:      # PLE carries -(idx+1)
+                    ples[-li - 1] = m
+            else:
+                blocks[li] = m
+        assert len(blocks) == n, f"LoopedQwen4Exp: expected {n} blocks, found {len(blocks)}"
+        pid = {id(v) for v in ples.values()}
+        head = [m for m in head if id(m) not in pid]
+        tail = [m for m in tail if id(m) not in pid]
+        # Retain the unmapped base so set_loop_passes can re-splice at a new T
+        # without reloading weights (the blocks keep their loaded tensors).
+        self._loop_base = (head, dict(blocks), ples, tail)
+        self._loop_epoch = getattr(self, "_loop_epoch", 0)
+        self._splice_loop_chain(c, cs, ce, T, head, blocks, ples, tail)
+
+    def _splice_loop_chain(self, c, cs, ce, T, head, blocks, ples, tail):
+        from ..model.loop_layout import build_loop_layout
+        n = c.num_hidden_layers
+        lay = build_loop_layout(n, cs, ce, T,
+                                tuple(sorted(int(p) - 1 for p in c.ple_layer_ids)))
+        chain = []
+        for item in lay["physical"]:
+            if item.kind == "block":
+                m = blocks[item.ref]
+            elif item.kind == "ple":
+                m = ples[item.ref]
+            else:
+                m = self._seam_module(item.ref, c)
+            m.layer_idx = len(chain)
+            chain.append(m)
+        self.modules = head + chain + tail
+        self.first_block_idx = len(head)
+        self.last_kv_module_idx = len(head) + lay["block_pos"][n - 1]
+        self.logit_layer_idx = len(self.modules) - 1
+        c.layer_map = lay["lm"]
+        c.layer_map_str = None
+        self.modules_dict = None            # rebuilt lazily over the new list
+        self.prepare_layer_map()            # recompute fwd_modules + instance counts
+        self.loop_aux = [m for m in chain if isinstance(m, LoopSeamModule)]
+        print(f"[LOOPFIN] graph: n={n} core=[{cs},{ce}) T={T} mode={c.loop_mode} "
+              f"omega={c.loop_cd_omega} ref={c.loop_cd_ref} map_len={len(lay['lm'])} "
+              f"inner={len(chain)} aux={len(self.loop_aux)}")
+
+    def set_loop_passes(self, n: int):
+        """Runtime loop-depth mutation (tabbyAPI POST /admin/loop_count). Re-splices
+        the seam at the new T from the retained base modules (weights stay resident),
+        clears the old per-pass adapters, re-mounts the overlay (carriers + LoRA folds
+        for the new T), and bumps the epoch so stale loop state / graphs invalidate.
+        Returns {previous, current, epoch, map_len}. Fail-closed on invalid depth."""
+        n = int(n)
+        c = self.config
+        if not getattr(c, "looped_qwen", 0):
+            raise RuntimeError("set_loop_passes: loop lane not enabled (EXL3_LOOPED_QWEN=0)")
+        if n < 1 or n > c.loop_max_passes:
+            raise ValueError(f"set_loop_passes: n={n} outside [1, {c.loop_max_passes}]")
+        if not hasattr(self, "_loop_base"):
+            raise RuntimeError("set_loop_passes: base modules not retained (seam never built)")
+        previous = int(c.loop_passes)
+        if n == previous:
+            return {"previous": previous, "current": n,
+                    "epoch": self._loop_epoch, "map_len": len(c.layer_map or [])}
+        head, blocks, ples, tail = self._loop_base
+        c.loop_passes = n
+        c.loop_enabled = (bool(c.looped_qwen) and n > 1
+                          and 0 <= c.loop_core_start < c.loop_core_end <= c.num_hidden_layers)
+        # Drop the old per-pass adapters from the reused block modules before re-mount.
+        for m in blocks.values():
+            lp = getattr(m, "lora_perpass", None)
+            if lp:
+                lp.clear()
+        self._splice_loop_chain(c, c.loop_core_start, c.loop_core_end, n,
+                                head, blocks, ples, tail)
+        self.overlay_loaded = False
+        if c.loop_enabled:
+            self.mount_loop_overlay()
+        self._loop_epoch += 1
+        return {"previous": previous, "current": n,
+                "epoch": self._loop_epoch, "map_len": len(c.layer_map or [])}
+
+    # ---- overlay mount ------------------------------------------------------
+
+    @override
+    def load(self, *args, **kwargs):
+        r = super().load(*args, **kwargs)
+        if getattr(self.config, "loop_enabled", False) and not self.overlay_loaded:
+            self.mount_loop_overlay()
+        return r
+
+    def overlay_files(self, path: str):
+        """Sidecar is ONE safetensors (real ckpt_final.safetensors) or a converted
+        directory holding shard .safetensors files + ckpt_final.json."""
+        if os.path.isdir(path):
+            shards = sorted(os.path.join(path, f) for f in os.listdir(path)
+                            if f.endswith(".safetensors"))
+            cj = os.path.join(path, "ckpt_final.json")
+            assert shards and os.path.isfile(cj), \
+                f"overlay dir {path}: need shard *.safetensors + ckpt_final.json"
+            return shards, cj
+        assert os.path.isfile(path), \
+            f"LoopedQwen4Exp overlay file missing: {path}"
+        return [path], os.path.join(os.path.dirname(path), "ckpt_final.json")
+
+    def mount_loop_overlay(self, path: str | None = None):
+        """Consume the FP32 overlay sidecar: per-pass LoRA folds onto Linear.lora_perpass
+        + FP32 carrier staging. FAIL-CLOSED: loop-ON with no readable overlay raises.
+        Inside a quantized pack directory the LoRA halves bind through loop_overlay.
+        bind_target's lora-suffix rewrites onto the already-loaded quant Linears."""
+        from ..model.loop_overlay import load_loop_lora, stage_carriers, carrier_consumed_names
+        from safetensors.torch import load_file
+        c = self.config
+        path = path or c.looped_qwen_overlay
+        if not path:
+            raise FileNotFoundError(
+                "LoopedQwen4Exp: EXL3_LOOPED_QWEN=1 requires EXL3_LOOPED_QWEN_OVERLAY=<path>; "
+                "fail-closed, never a silent base-weights loop")
+        files, ckpt_json = self.overlay_files(path)
+        if os.path.isfile(ckpt_json):
+            with open(ckpt_json, encoding="utf8") as f:
+                jlc = json.load(f).get("loop_config", {})
+            for k, ours in (("core_start", c.loop_core_start), ("core_end", c.loop_core_end),
+                            ("mode", c.loop_mode)):
+                if k in jlc and jlc[k] != ours:
+                    raise ValueError(f"LoopedQwen4Exp: ckpt_final.json {k}={jlc[k]!r} disagrees "
+                                     f"with config.json {ours!r}")
+        tensors = {}
+        for fp in files:
+            tensors.update(load_file(fp))
+        cs, ce, T = c.loop_layer_spans()
+        entries, mixers = stage_carriers(
+            tensors, hidden_size=c.hidden_size, hc_mult=c.hc_mult,
+            entry_rank=c.entry_rank, mixer_rank=c.mixer_rank,
+            core_steps=ce - cs, T=T, storage_dtype=torch.float32)
+        adapter, census = load_loop_lora(
+            tensors, modules_dict=self.modules_dict, loop_config=c.loop_cfg, T=T)
+        aux = [m for m in self.loop_aux if m.slot_kind in ("entry", "mixer")]
+        k = 0
+        dev = next(m for m in self.modules if m.key and m.key.endswith(f"layers.{cs}")).device
+        if c.loop_mode == "gated_workspace":
+            for p in range(1, T):
+                aux[k].attach(entries[p - 1], dev); k += 1
+                for i in range(ce - cs):
+                    aux[k].attach(mixers[p - 1][i], dev); k += 1
+        else:
+            # anchor_reset / residual_refine: no entry carrier; mixers still staged
+            for p in range(1, T):
+                for i in range(ce - cs):
+                    aux[k + 1].attach(mixers[p - 1][i], dev)
+                k += 1 + (ce - cs)
+        self.overlay_loaded = True
+        consumed = carrier_consumed_names(ce - cs, T)
+        print(f"[LOOPFIN] overlay mounted: T={T} tensors={census.total} "
+              f"accounted={census.accounted}/{census.total} carriers={len(consumed)} "
+              f"adapters_bound=yes path={path}")
+        return census
+
+    @override
+    def prepare_inputs(self, input_ids: torch.Tensor, params: dict) -> torch.Tensor:
+        # Fresh per-forward loop state (the loop re-runs every forward, eager and
+        # graph alike; stale anchors from a previous step must never leak)
+        for key in (KEY_ANCHOR, KEY_PASS_PREV, KEY_PASS_PREV2, KEY_M0):
+            params.pop(key, None)
+        return super().prepare_inputs(input_ids, params)
+
+
+class LoopSeamModule(Module):
+    """One engine Module per carrier/capture position. Pure function of (x, params)
+    plus a staged carrier; no hidden device state. CPU-importable and CUDA-graph
+    friendly (params reads pair with the per-bank row bake, GDN_REWIRE boot item 4b)."""
+
+    def __init__(self, name: str, slot_kind: str, key_slot: str | None = None,
+                 mode: str = "gated_workspace", first: bool = False):
+        super().__init__(config=None, key=name, qmap=None)
+        self.slot_kind = slot_kind
+        self.key_slot = key_slot
+        self.mode = mode
+        self.first = first
+        self.carrier = None
+        self.cd_omega = 0.0
+        self.cd_ref = "prev"
+        self.cd_rms_match = True
+
+    def attach(self, carrier, device):
+        self.carrier = carrier.to(device) if device is not None else carrier
+
+    @override
+    def optimizer_targets(self):
+        return []
+
+    @override
+    def forward(self, x: torch.Tensor, params: dict, out_dtype=None):
+        sk = self.slot_kind
+        if sk == "cap":
+            prev = params.get(KEY_PASS_PREV)
+            if prev is not None:
+                params[KEY_PASS_PREV2] = prev
+            params[KEY_PASS_PREV] = x
+            # The anchor seam carries key_slot=KEY_ANCHOR: publish the anchor
+            # (prelude output) so the workspace-entry carrier mixes against it.
+            # Without this the anchor is never written and the entry gate reads
+            # an unset/stale anchor -> garbage across passes.
+            if self.key_slot is not None:
+                params[self.key_slot] = x
+            if self.first:
+                params[KEY_M0] = x
+            return x
+        if sk == "entry":
+            anchor = params[KEY_ANCHOR]
+            if self.mode == "anchor_reset":       # reference variant: x = anchor
+                return anchor
+            if self.mode == "residual_refine":    # reference variant: x = m_prev
+                return x
+            if self.carrier is None:
+                raise RuntimeError(f"{self.key}: workspace-entry carrier not mounted (fail-closed)")
+            return self.carrier(anchor, x)
+        if sk == "mixer":
+            if self.carrier is None:
+                raise RuntimeError(f"{self.key}: cross-pass mixer carrier not mounted (fail-closed)")
+            return self.carrier(x, params[KEY_PASS_PREV])
+        if sk == "loopcd":
+            ref = params[KEY_M0] if self.cd_ref == "first" else params[KEY_PASS_PREV2]
+            return outlier_guarded_loopcd_hidden(
+                x, ref, omega=self.cd_omega, rms_match_enabled=self.cd_rms_match)
+        raise RuntimeError(f"{self.key}: unknown seam {sk}")
+
+
+class Qwen4ExpLoopCGConfig(Qwen4ExpLoopConfig):
+    """Second official arch string accepted verbatim (multimodal-wrapper release)."""
+    arch_string = "LoopedQwen4ExpForConditionalGeneration"
+
+
+Qwen4ExpLoopModel.config_class = Qwen4ExpLoopConfig
+
+
+class Qwen4ExpLoopCGModel(Qwen4ExpLoopModel):
+    config_class = Qwen4ExpLoopCGConfig
