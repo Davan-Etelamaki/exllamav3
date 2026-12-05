@@ -17,6 +17,13 @@ from functools import lru_cache
 NO_SWAP = False
 import threading
 
+# Opt-in fast quantization path (exl3-fast-quant port, default off). The extension gates its
+# K = 2..4 packed-history kernel on the same environment variable; Python reads it per call so a
+# test process can toggle it, and get_temp_buffers keys its cache on the flag so the scratch
+# layout always matches what the extension would use
+def fast_quant_enabled() -> bool:
+    return os.environ.get("EXL3_FAST_QUANT", "") == "1"
+
 # Constant
 had_k, had_n = 128, 128
 codebook_scale = 1.24371088
@@ -77,16 +84,20 @@ def tensor_core_perm_i(device):
 
 
 @lru_cache
-def get_temp_buffers(device, K: int, tile_len: int = 256, cb: int = 0):
+def get_temp_buffers(device, K: int, tile_len: int = 256, cb: int = 0, fast_env: bool = False):
     index = torch.device(device).index if not isinstance(device, int) else device
     if index is None:
         index = torch.cuda.current_device()
     # The extension picks the kernel per architecture / K / codebook and reports the wave it can
     # keep resident (blocks per SM x SMs); the dense specializations keep costs in shared memory
-    # and store one branch bit (K = 1) or byte (K >= 2) per state
-    optimized, wave = ext.quantize_tiles_scratch(index, K, cb == 1, cb == 2, tile_len)
+    # and store one branch bit (K = 1) or byte (K >= 2) per state, or the 2/4-bit packed history
+    # of the fast path (2 bits per edge at K = 2, 4 bits at K = 3/4)
+    optimized, fast, wave = ext.quantize_tiles_scratch(index, K, cb == 1, cb == 2, tile_len)
     if optimized:
-        history_cols = (65536 >> K) // (8 if K == 1 else 1)
+        if fast:
+            history_cols = (65536 >> K) // (4 if K == 2 else 2)
+        else:
+            history_cols = (65536 >> K) // (8 if K == 1 else 1)
         temp_costs = torch.empty((1,), dtype = torch.half, device = device)
         temp_edges = torch.empty((wave, tile_len, history_cols), dtype = torch.uint8, device = device)
         return temp_costs, temp_edges
@@ -164,9 +175,12 @@ def quantize_tiles(tiles, quant_args: dict):
     assert tiles.shape[1] == 256 or (mul1 and tiles.shape[1] % 2 == 0), \
         "quantize_tiles: tile length must be 256, or an even row length with the mul1 codebook"
     cb = 2 if mul1 else 1 if mcg else 0
-    quantized_tiles = torch.zeros_like(tiles)
-    quantized_idx = torch.zeros_like(tiles, dtype = torch.short)
-    temp_costs, temp_edges = get_temp_buffers(tiles.device, K, tiles.shape[1], cb)
+    # The fast path's kernel writes every output position, so the outputs need no zero fill
+    fast = fast_quant_enabled()
+    alloc = torch.empty_like if fast else torch.zeros_like
+    quantized_tiles = alloc(tiles)
+    quantized_idx = alloc(tiles, dtype = torch.short)
+    temp_costs, temp_edges = get_temp_buffers(tiles.device, K, tiles.shape[1], cb, fast)
     ext.quantize_tiles(
         tiles,
         quantized_tiles,
@@ -358,7 +372,7 @@ def quantize_tiles_multigpu(tiles, quant_args: dict):
                 # Work buffers
                 K = quant_args["K"]
                 mcg, mul1 = quant_codebook(quant_args)
-                temp_costs, temp_edges = get_temp_buffers(device, K, 256, 2 if mul1 else 1 if mcg else 0)
+                temp_costs, temp_edges = get_temp_buffers(device, K, 256, 2 if mul1 else 1 if mcg else 0, fast_quant_enabled())
 
                 ext.quantize_tiles(
                     dev_tiles,
@@ -954,6 +968,19 @@ def block_trace(A, B, block_size = 1024):
     """
     Compute trace(A.T @ B @ A) in column blocks of B to bound the temporary
     """
+    if fast_quant_enabled():
+        # Vectorized form of the same contraction, one .item() sync for the whole trace: the
+        # concept from exl3-fast-quant CHANGELOG v1.1.0 (matmul-then-multiply instead of a
+        # three-operand einsum per block). Contracts over the block index first, so results can
+        # differ from the einsum order in last-bit rounding; falls back to the looped path on OOM
+        try:
+            total = torch.zeros((), dtype = A.dtype, device = A.device)
+            for j_start in range(0, B.shape[1], block_size):
+                j_end = min(j_start + block_size, B.shape[1])
+                total += (A * (B[:, j_start:j_end] @ A[j_start:j_end, :])).sum()
+            return total.item()
+        except torch.cuda.OutOfMemoryError:
+            free_mem()
     total = 0.0
     for j_start in range(0, B.shape[1], block_size):
         j_end = min(j_start + block_size, B.shape[1])

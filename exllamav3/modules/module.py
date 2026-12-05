@@ -89,7 +89,7 @@ class Module(ABC):
     # forward ends with a collective over its per-rank partial outputs. tp_owner is the one rank
     # that holds the WHOLE module when the allocator placed it that way (max_devices = 1, or a
     # plan that happened to give every channel to one device): the other ranks then hold stubs
-    # contributing zeros, and the collective is a byte-exact broadcast from the owner instead of
+    # contributing zeros, and the collective is a byte-exact broadcast from the user instead of
     # a sum through the reduce wire (which rounds fp32 outputs to bf16 on the native backend)
     tp_owner: int | None = None
 

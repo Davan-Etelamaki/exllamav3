@@ -881,7 +881,8 @@ class GatedMLP(Module):
 
             for s in r:
 
-                if self.bc is not None and bsz * q_len <= DECODE_MAX_BSZ:
+                if self.bc is not None and bsz * q_len <= DECODE_MAX_BSZ \
+                        and not torch.cuda.is_current_stream_capturing():
                     d = torch.empty_like(x, dtype = out_dtype or self.out_dtype)
                     xv = x.view(1, bsz * q_len, dim)     # local view: x itself feeds every slice
                     self.bc.run_bszN(xv, d.view(xv.shape))
@@ -906,6 +907,7 @@ class GatedMLP(Module):
                         and isinstance(down_inner, LinearEXL3)
                         and down_lin.out_features > 0
                         and not down_lin.lora_a_tensors
+                        and not getattr(down_lin, "lora_perpass", None)
                         and not (down_lin.qmap and "capture" in params)
                         and g.shape[-1] == down_lin.in_features
                         and g.dtype in (torch.half, torch.float)

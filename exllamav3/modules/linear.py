@@ -6,8 +6,10 @@ import numpy as np
 from ..model.config import Config
 from . import Module
 from .quant import LinearFP16, LinearFP16Packed, PackedSegment, packed_fmt, LinearEXL3
-from .quant.exl3_lib.hessian_packed import accumulate_, packed_numel
+from .quant.nvfp4_tensor import Nvfp4PackedWeight
+from .quant.nvfp4_linear import LinearNVFP4Packed, pad_triple
 from .quant.exl3_lib import quantize_exl3, quantize_exl3_batch
+from .quant.exl3_lib.hessian_packed import packed_numel, accumulate_
 from .quant.exl3_lib.quantize import codebook_mcg_mult, codebook_mul1_mult
 from ..ext import exllamav3_ext as ext
 from ..model.model_tp_alloc import TPAllocation
@@ -104,6 +106,10 @@ class Linear(Module):
         self.qgroup = qgroup or key
         self.lora_a_tensors = {}
         self.lora_b_tensors = {}
+        # Per-pass conditioned LoRA (looped-Qwen overlay, see modules/loop_lora.py):
+        # adapter -> this module's pre-folded per-layer-instance slot list. Empty for
+        # every stock model/path, which keeps the scalar lora_a_tensors behavior unchanged.
+        self.lora_perpass = {}
         # Optional frequency-selected column subset for drafting (see modules/sparse_head.py); the
         # regular forward never consults it
         self.sparse_head = None
@@ -209,7 +215,36 @@ class Linear(Module):
         return w.half()
 
 
+    # NVFP4 packed triple spelling (ours): U8 payload [rows, cols/2] with two e2m1 nibbles per
+    # byte, U8 E4M3 block scales [rows, cols/16], f32 scalar global scale at {key}.weight_scale_2.
+    # Geometry is the discriminator: an exact (rows, cols_packed/8) scale grid is the 16-element
+    # NVFP4 block grid; coarser grids (E8M0 128x128 / 1x32) and 1-D per-tensor spellings are not
+    # NVFP4 and fall through to their existing paths. Returns (packed, scales, g) or None.
+    @staticmethod
+    def nvfp4_triple(stc, key: str, dev) -> tuple[torch.Tensor, torch.Tensor, float] | None:
+        if not (stc.has_tensor(key + ".weight") and stc.has_tensor(key + ".weight_scale") and
+                stc.has_tensor(key + ".weight_scale_2")):
+            return None
+        w = stc.get_tensor(key + ".weight", dev, optional = True, no_defer = True)
+        s = stc.get_tensor(key + ".weight_scale", dev, optional = True, no_defer = True)
+        g = stc.get_tensor(key + ".weight_scale_2", dev, optional = True, no_defer = True)
+        if w is None or s is None or g is None:
+            return None
+        if w.dim() != 2 or w.dtype != torch.uint8:
+            return None
+        if s.dim() != 2 or s.dtype != torch.uint8:
+            return None
+        if g.numel() != 1 or not g.is_floating_point():
+            return None
+        rows, half_cols = w.shape
+        if half_cols % 8 != 0 or s.shape != (rows, half_cols // 8):
+            return None
+        return w, s, float(g.reshape(-1)[0].item())
+
+
     def load_fp16(self, key: str | list[str]) -> bool:
+
+        nv_inner = None
 
         if self.config.stc.has_tensor_group(key, ["weight"]):
 
@@ -245,54 +280,87 @@ class Linear(Module):
                 dev = "cpu" if self.is_sliced else self.device
                 pad1 = (self.out_features,) if not self.is_sliced else None
                 pad2 = (self.in_features, self.out_features) if not self.is_sliced else None
-                scale_q = self.config.stc.get_tensor(key + ".scale", dev, optional = True, no_defer = True)
-                if scale_q is None and self.config.stc.has_tensor(key + ".weight_scale"):
-                    # MiMo-V2 routed experts: same E8M0 block grid, named "weight_scale" and
-                    # stored as U8 exponent bytes. Only 2D uint8 scales route here; float
-                    # "weight_scale" tensors keep the per-row/per-tensor fp8 path below. Fetched
-                    # untransposed because the dequant runs in checkpoint (out, in) orientation
-                    ws_q = self.config.stc.get_tensor(key + ".weight_scale", dev, optional = True, no_defer = True)
-                    if ws_q is not None and ws_q.dim() == 2 and ws_q.dtype == torch.uint8:
-                        scale_q = ws_q
-                if scale_q is not None and scale_q.dim() == 2:
-                    # DeepSeek-V4 style: fp8/fp4 blocks + E8M0 scale grid, checkpoint
-                    # orientation (out, in); dequant first, then orient/pad like a plain load
-                    w_raw = self.config.stc.get_tensor(key + ".weight", dev, no_defer = True, arena = False)
-                    if self._packed_source() and self.transposed_load and scale_q.dtype == torch.uint8 \
-                            and packed_fmt(w_raw) is not None:
-                        # Conversion: keep the bytes packed, dequantize per use (LinearFP16Packed)
-                        return self._make_packed([PackedSegment(w_raw, scale_q, packed_fmt(w_raw))], None)
-                    weight = self.dequant_e8m0_blocks_(w_raw, scale_q)
-                    if self.transposed_load:
-                        weight = weight.T
-                    weight = weight.contiguous() if self.is_sliced else self.pad_out(weight.contiguous())
-                    bias = None
+                nv = Linear.nvfp4_triple(self.config.stc, key, dev) \
+                    if isinstance(key, str) and not self.is_sliced else None
+                if nv is not None:
+                    # NVFP4 packed triple (U8 nibble payload, U8 E4M3 block scales, f32 global
+                    # scale). Checkpoint orientation is (out, in) — the packed lane's native
+                    # domain — so transposed loads stay packed resident: pad in packed space
+                    # (zero payload x zero scale contributes exactly zero) and the inner decodes
+                    # inside the matvec. Other orientations take the container decode path
+                    # (orient, then pad) and land as fp16 as before. Scale-grid geometry was
+                    # checked at detection, so coarse E8M0 grids never land here.
+                    packed, nv_scales, nv_g = nv
+                    bias = self.config.stc.get_tensor(key + ".bias", dev, float2half = True,
+                                                      optional = True, pad_to = pad1, no_defer = True)
                     scale = scale_inv = None
+                    if self.transposed_load:
+                        packed, nv_scales = pad_triple(packed, nv_scales,
+                                                       self.out_features, self.in_features)
+                        nv_inner = LinearNVFP4Packed(
+                            self.in_features,
+                            self.out_features,
+                            packed,
+                            nv_scales,
+                            nv_g,
+                            bias,
+                            self.out_dtype,
+                            key = self.key
+                        )
+                    else:
+                        weight = Nvfp4PackedWeight(packed.contiguous(), nv_scales.contiguous(),
+                                                   nv_g).decode(torch.float16)
+                        weight = self.pad_out(weight.contiguous())
+                        weight = weight.to(self.device)
                 else:
-                    if self._packed_source() and self.transposed_load:
-                        # fp8 with a per-tensor / per-row weight_scale or a block weight_scale_inv (Transformers
-                        # finegrained fp8, DeepSeek-V3 style): the fp8 bytes stay packed
+                    scale_q = self.config.stc.get_tensor(key + ".scale", dev, optional = True, no_defer = True)
+                    if scale_q is None and self.config.stc.has_tensor(key + ".weight_scale"):
+                        # MiMo-V2 routed experts: same E8M0 block grid, named "weight_scale" and
+                        # stored as U8 exponent bytes. Only 2D uint8 scales route here; float
+                        # "weight_scale" tensors keep the per-row/per-tensor fp8 path below. Fetched
+                        # untransposed because the dequant runs in checkpoint (out, in) orientation
+                        ws_q = self.config.stc.get_tensor(key + ".weight_scale", dev, optional = True, no_defer = True)
+                        if ws_q is not None and ws_q.dim() == 2 and ws_q.dtype == torch.uint8:
+                            scale_q = ws_q
+                    if scale_q is not None and scale_q.dim() == 2:
+                        # DeepSeek-V4 style: fp8/fp4 blocks + E8M0 scale grid, checkpoint
+                        # orientation (out, in); dequant first, then orient/pad like a plain load
                         w_raw = self.config.stc.get_tensor(key + ".weight", dev, no_defer = True, arena = False)
-                        fmt = packed_fmt(w_raw)
-                        if fmt is not None and fmt != 1:
-                            sc_ = self.config.stc.get_tensor(key + ".weight_scale", dev, optional = True, no_defer = True)
-                            si_ = self.config.stc.get_tensor(key + ".weight_scale_inv", dev, optional = True, no_defer = True)
-                            assert sc_ is None or si_ is None
-                            block = (128, 128) if si_ is not None and si_.dim() == 2 else None
-                            sc_ = sc_ if sc_ is not None else si_
-                            if sc_ is None or sc_.dim() <= 2:
-                                bias = self.config.stc.get_tensor(key + ".bias", dev, float2half = True, optional = True, pad_to = pad1, no_defer = True)
-                                return self._make_packed([PackedSegment(w_raw, sc_, fmt, block = block)], bias)
-                        del w_raw
-                    scale = self.config.stc.get_tensor(key + ".weight_scale", dev, transpose = self.transposed_load, optional = True, no_defer = True)
-                    scale_inv = self.config.stc.get_tensor(key + ".weight_scale_inv", dev, transpose = self.transposed_load, optional = True, no_defer = True)
-                    assert scale is None or scale_inv is None
-                    # Scaled loads are rewritten into a new tensor below: keep the raw load out of
-                    # the loader's slab blocks, where the dead copy would otherwise stay resident
-                    rescaled = scale is not None or scale_inv is not None or self.weight_scale != 1.0
-                    no_defer = rescaled
-                    weight = self.config.stc.get_tensor(key + ".weight", dev, float2half = True, transpose = self.transposed_load, pad_to = pad2, no_defer = no_defer, arena = not rescaled)
-                    bias = self.config.stc.get_tensor(key + ".bias", dev, float2half = True, optional = True, pad_to = pad1, no_defer = no_defer, arena = not rescaled)
+                        if self._packed_source() and self.transposed_load and scale_q.dtype == torch.uint8 \
+                                and packed_fmt(w_raw) is not None:
+                            # Conversion: keep the bytes packed, dequantize per use (LinearFP16Packed)
+                            return self._make_packed([PackedSegment(w_raw, scale_q, packed_fmt(w_raw))], None)
+                        weight = self.dequant_e8m0_blocks_(w_raw, scale_q)
+                        if self.transposed_load:
+                            weight = weight.T
+                        weight = weight.contiguous() if self.is_sliced else self.pad_out(weight.contiguous())
+                        bias = None
+                        scale = scale_inv = None
+                    else:
+                        if self._packed_source() and self.transposed_load:
+                            # fp8 with a per-tensor / per-row weight_scale or a block weight_scale_inv
+                            # (Transformers finegrained fp8, DeepSeek-V3 style): the fp8 bytes stay packed
+                            w_raw = self.config.stc.get_tensor(key + ".weight", dev, no_defer = True, arena = False)
+                            fmt = packed_fmt(w_raw)
+                            if fmt is not None and fmt != 1:
+                                sc_ = self.config.stc.get_tensor(key + ".weight_scale", dev, optional = True, no_defer = True)
+                                si_ = self.config.stc.get_tensor(key + ".weight_scale_inv", dev, optional = True, no_defer = True)
+                                assert sc_ is None or si_ is None
+                                block = (128, 128) if si_ is not None and si_.dim() == 2 else None
+                                sc_ = sc_ if sc_ is not None else si_
+                                if sc_ is None or sc_.dim() <= 2:
+                                    bias = self.config.stc.get_tensor(key + ".bias", dev, float2half = True, optional = True, pad_to = pad1, no_defer = True)
+                                    return self._make_packed([PackedSegment(w_raw, sc_, fmt, block = block)], bias)
+                            del w_raw
+                        scale = self.config.stc.get_tensor(key + ".weight_scale", dev, transpose = self.transposed_load, optional = True, no_defer = True)
+                        scale_inv = self.config.stc.get_tensor(key + ".weight_scale_inv", dev, transpose = self.transposed_load, optional = True, no_defer = True)
+                        assert scale is None or scale_inv is None
+                        # Scaled loads are rewritten into a new tensor below: keep the raw load out of
+                        # the loader's slab blocks, where the dead copy would otherwise stay resident
+                        rescaled = scale is not None or scale_inv is not None or self.weight_scale != 1.0
+                        no_defer = rescaled
+                        weight = self.config.stc.get_tensor(key + ".weight", dev, float2half = True, transpose = self.transposed_load, pad_to = pad2, no_defer = no_defer, arena = not rescaled)
+                        bias = self.config.stc.get_tensor(key + ".bias", dev, float2half = True, optional = True, pad_to = pad1, no_defer = no_defer, arena = not rescaled)
                 if scale is not None:
                     weight = self.apply_fp8_scales_(weight, scale)
                 elif scale_inv is not None:
@@ -301,6 +369,11 @@ class Linear(Module):
                     weight = (weight.float() * self.weight_scale).to(weight.dtype)
                     if bias is not None:
                         bias = (bias.float() * self.weight_scale).to(bias.dtype)
+
+            if nv_inner is not None:
+                self.inner = nv_inner
+                self.quant_type = nv_inner.quant_type
+                return True
 
             self.inner = LinearFP16(
                 self.in_features,
@@ -642,6 +715,7 @@ class Linear(Module):
         self.sparse_head = None
         self.lora_a_tensors.clear()
         self.lora_b_tensors.clear()
+        self.lora_perpass.clear()
 
 
     @override
@@ -812,7 +886,7 @@ class Linear(Module):
             if pass_qmaps is None or self.qmap in pass_qmaps:
                 self.capture_H(x, params)
 
-        if self.lora_a_tensors:
+        if self.lora_a_tensors or self.lora_perpass:
             lora_input = x
         else:
             lora_input = None
@@ -826,7 +900,7 @@ class Linear(Module):
             x = x[..., :self.out_features_unpadded].contiguous()
 
         if lora_input is not None:
-            self.apply_lora(lora_input, x)
+            self.apply_lora(lora_input, x, params)
 
         if self.pre_scale != 1.0:
             x *= self.pre_scale
@@ -837,7 +911,7 @@ class Linear(Module):
         return x
 
 
-    def apply_lora(self, lora_input: torch.Tensor, x: torch.Tensor):
+    def apply_lora(self, lora_input: torch.Tensor, x: torch.Tensor, params: dict | None = None):
         orig_shape = lora_input.shape
         flat = lora_input.view(-1, orig_shape[-1])
         for lora, a in self.lora_a_tensors.items():
@@ -846,6 +920,12 @@ class Linear(Module):
                 lora_in = flat if flat.dtype == a.dtype else flat.to(a.dtype)
                 delta = lora_in @ a @ b
                 x += delta.view(*orig_shape[:-1], -1).to(x.dtype)
+        if self.lora_perpass:
+            # Looped-Qwen overlay: per-layer-instance conditioned folds select by the
+            # visit index the relayered executor publishes (model_ls run_section).
+            from .loop_lora import apply_perpass_delta
+            inst = (params or {}).get("layer_instance", 0)
+            apply_perpass_delta(self.lora_perpass, lora_input, x, inst)
 
 
     def quant_format_id(self):

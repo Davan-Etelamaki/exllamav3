@@ -4,7 +4,7 @@ import torch
 from ..model.config import Config
 from ..util.device_copy import host_to_device
 from ..util.rope import RopeSettings, RoPE
-from ..util.tensor import get_for_device, to2, g_tensor_cache
+from ..util.tensor import get_for_device, to2, g_tensor_cache, _capturing
 from . import Module, Linear, RMSNorm, LayerNorm
 from ..constants import PAGE_SIZE
 from .attention_fn.triton_paged import paged_attn_triton_decode, paged_attn_triton_prefill
@@ -1013,8 +1013,19 @@ class SlidingAttention(Module):
                 plan.append(None)
                 continue
             pos0 = positions[i]
-            assert rs.window_beg <= pos0 <= rs.position, \
-                f"SlidingAttention.plan_state_rows: position {pos0} outside the state's window [{rs.window_beg}, {rs.position}]"
+            if not (rs.window_beg <= pos0 <= rs.position):
+                # [MTP-DESYNC] plan_state_rows desync family (#573, #605-608 class): the cloned
+                # target cache_seqlens handed to a DFlash-family ring update can run AHEAD of the
+                # draft recurrent state after a rewind or a fresh-state replay gap. A lag of at
+                # most one page degrades this row to a skipped update (the ring keeps last
+                # round's context, same as a length-0 row); deeper desync is a real geometry
+                # bug and must stay loud.
+                if pos0 > rs.position and pos0 - rs.position <= PAGE_SIZE:
+                    plan.append(None)
+                    continue
+                raise AssertionError(
+                    f"SlidingAttention.plan_state_rows: position {pos0} outside the state's window [{rs.window_beg}, {rs.position}]"
+                )
             cache_pos = pos0 - rs.window_beg
             shift = 0 if cache_pos + n <= S else (cache_pos + n + PAGE_SIZE - 1) // PAGE_SIZE * PAGE_SIZE - S
             plan.append((rs.slot, pos0, cache_pos, n, shift))
@@ -1093,8 +1104,25 @@ class SlidingAttention(Module):
         key = ("swa_seqlens", self.device, tuple(positions_l))
         cache_seqlens = dev_cache.get(key)
         if cache_seqlens is None:
-            cache_seqlens = host_to_device(torch.tensor(positions_l, dtype = torch.int32), self.device)
-            dev_cache[key] = cache_seqlens
+            if _capturing():
+                # positions_l advances EVERY decode round. A pageable copy here would
+                # hit the F3 pin shim (device_copy.host_to_device): legal in capture but frozen —
+                # replays would attend over the capture round's window. Derive the lengths on
+                # device instead, from the generator's pinned cache_seqlens staging (refilled in
+                # place before every replay, uploaded by the graph's own recorded copy), minus
+                # the per-row window rebasing offset, which is constant within a capture key
+                # (fwd_graph.make_key carries state identity; rs.window_beg moves only with the
+                # state). The wbeg upload is a capture-constant pageable tensor: the F3 shim pins
+                # and freezes it, which is exactly right here. Eager path below is byte-identical
+                # to the pre-C behavior.
+                base = get_for_device(params, "cache_seqlens", self.device)
+                wbeg = host_to_device(
+                    torch.tensor([rs.window_beg for rs in rsg], dtype = torch.int32), self.device
+                )
+                cache_seqlens = base.to(torch.int32) - wbeg
+            else:
+                cache_seqlens = host_to_device(torch.tensor(positions_l, dtype = torch.int32), self.device)
+                dev_cache[key] = cache_seqlens
         return bt, cache_seqlens
 
 
@@ -1102,6 +1130,11 @@ class SlidingAttention(Module):
         """Graph-captured decode step over the sliding-window state (projections through
         o_proj as one replayed CUDA graph). Returns the block output, or None when the
         configuration is unsupported."""
+        # NESTED-CAPTURE GUARD — same class as attn.py bc_attn_step: this step
+        # replays its own graph, so it must decline while an outer capture is in flight
+        # (WJ1/REPORT.md:93 abort chain). Eager fallback below is capture-legal.
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            return None
         # Separate query, key and value inputs: the first is the query input
         xs = x if isinstance(x, tuple) else (x,)
         if any(t.dtype != torch.float16 or not t.is_contiguous() for t in xs):

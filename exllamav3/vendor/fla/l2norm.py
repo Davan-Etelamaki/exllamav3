@@ -132,6 +132,21 @@ def l2norm_fwd(
     return y.view(x_shape_og), rstd.view(x_shape_og[:-1])
 
 
+class L2NormFunction(torch.autograd.Function):
+
+    @staticmethod
+    def forward(ctx, x, eps = 1e-6, output_dtype = None):
+        y, rstd = l2norm_fwd(x, eps, output_dtype)
+        ctx.save_for_backward(x, rstd)
+        ctx.eps = eps
+        return y
+
+    @staticmethod
+    def backward(ctx, dy):
+        # Only the forward kernel is vendored; the wrapper covers the inference path
+        raise NotImplementedError("l2norm backward kernel is not vendored")
+
+
 def l2norm(
     x: torch.Tensor,
     eps: float = 1e-6,

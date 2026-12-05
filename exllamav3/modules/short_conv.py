@@ -18,6 +18,31 @@ from ..cache.recurrent import (
 
 
 
+class CheckpointStale(RuntimeError):
+    """
+    A recurrent checkpoint written against a different recurrent-layer registry (wheel or
+    model epoch changed) cannot be unstashed onto the live layers. Callers must treat it as
+    a cache MISS — replay from zero — never as an abort: the served engine lost requests to
+    KeyError(6,0) from exactly this shape (lane, pre-MTP baseline and again 2026-11-27
+    00:56 on resumed 25k-token conversations).
+    """
+
+
+def checkpoint_is_compatible(stashed: dict, registry_keys) -> bool:
+    """
+    Whether a stash carries a payload for THIS exact recurrent-layer registry. Blobs without
+    registry_keys (written before this fingerprint existed) are stale by design, and so are
+    blobs whose payload keys were rewritten by a serializer (the persistent tier spells tuple
+    layer keys as strings while list VALUES like registry_keys survive intact — a matching
+    fingerprint with a missing layer payload is exactly the KeyError(6,0) signature seen live
+    on lane 2026-11-27 02:38 x16), so the disk pool self-heals on first touch.
+    """
+    keys = sorted(registry_keys)
+    if stashed.get("registry_keys") != keys:
+        return False
+    return all(k in stashed for k in keys)
+
+
 def mp_cache_short_conv_recurrent_rewind(local_context: dict, cache_id: int, slot: int, last_history, num_tokens):
     recurrent_modules = local_context["recurrent_modules"]
     for module in recurrent_modules:
@@ -97,7 +122,9 @@ class ShortConvState:
     def stash(self):
         stashed = self.stash_header()
         if not self.cache.model.loaded_tp:
-            stashed.update(self.stash_layers(self.cache.get_all_recurrent_layers()))
+            registry = self.cache.get_all_recurrent_layers()
+            stashed["registry_keys"] = sorted(registry)
+            stashed.update(self.stash_layers(registry))
         else:
             cp_handle = new_checkpoint_handle()
             self.cache.model.tp_dispatch_all(mp_cache_recurrent_stash, (id(self.cache), cp_handle, self.slot))
@@ -108,7 +135,15 @@ class ShortConvState:
     def unstash(self, stashed: dict):
         assert self.position == stashed["position"]
         if not self.cache.model.loaded_tp:
-            for k, l in self.cache.get_all_recurrent_layers().items():
+            registry = self.cache.get_all_recurrent_layers()
+            if not checkpoint_is_compatible(stashed, registry):
+                missing = sorted(k for k in registry if k not in stashed)
+                raise CheckpointStale(
+                    f"recurrent checkpoint at position {stashed['position']} written by registry "
+                    f"{stashed.get('registry_keys')}, live registry {sorted(registry)}"
+                    + (f", missing entries {missing}" if missing else "")
+                )
+            for k, l in registry.items():
                 l.unstash(self.slot, stashed[k])
         else:
             cp_handle = stashed["tp_handle"]
@@ -184,8 +219,10 @@ class ShortConvLayerState:
     def rewind(self, slot: int, last_history: int, num_tokens: int):
         # Without recorded history nothing was provisional: the rewind is a position correction
         # on the state object only (see GDNState.rewind)
-        assert num_tokens >= 0 and (last_history == 0 or num_tokens <= last_history), \
-            f"short-conv rewind: {num_tokens} tokens outside the recorded history of {last_history}"
+        # [GS] gdn-fulldiscard16c: full-window rollback of a chunked sub-round discards the
+        # whole pass (last_history + 1 rows incl. the lead); the ring copy-back handles it.
+        assert num_tokens >= 0 and (last_history == 0 or num_tokens <= last_history + 1), \
+            f"short-conv rewind: {num_tokens} tokens outside the recorded history of {last_history} (+1 full-discard)"
         cdim = self.module.conv_kernel_size
         if last_history > 0:
             c_state = self.conv_state[slot, :, :cdim]
@@ -426,8 +463,17 @@ class ConvTailBank:
         provisional: without recorded history a rewind is a position correction on the state object only"""
         if last_history == 0:
             return None
-        assert 0 <= num_tokens <= min(last_history, self.max_history), \
-            f"conv tail rewind: {num_tokens} tokens outside the recorded history of {last_history}"
+        # [GS] gdn-fulldiscard16c-completion: chunked-verify16 releases a row that finished in an
+        # earlier sub-round with a full-window rewind of cap tokens while that sub-round recorded
+        # cap - 1 history (advance_recurrent_states records seqlen - 1); the sibling states
+        # (GDNState/PLE/inkling2_loop/ShortConvLayerState) all accept this +1 as a full discard of
+        # the provisional pass -- the settled base row is already the committed state, no copy-back
+        # (mirrors GDNState.rewind: full_discard keeps the base row, no flip). A copy of
+        # last_history + 1 would underflow the right-aligned provisional region anyway.
+        assert (0 <= num_tokens <= min(last_history, self.max_history)) or num_tokens == last_history + 1, \
+            f"conv tail rewind: {num_tokens} tokens outside the recorded history of {last_history} (+1 full-discard)"
+        if num_tokens == last_history + 1:
+            return None
         cs = self.buf
         es = cs.element_size()
         base = cs.data_ptr() + slot * cs.stride(0) * es

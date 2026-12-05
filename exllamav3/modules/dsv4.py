@@ -1503,7 +1503,7 @@ class DSV4Attention(Module):
             slot_l.append(slot)
 
         # Whole-batch BC graph (house pattern): all per-job state device-driven through the
-        # owner's (6, MAX_B) array and block-table static, the input pointer is the only
+        # user's (6, MAX_B) array and block-table static, the input pointer is the only
         # patched parameter. Declines (no fan / non-exl3 projections) fall through to the
         # eager batched body below
         if dsv4_batch_graph and B <= 8 and S <= 16 and R <= 32:

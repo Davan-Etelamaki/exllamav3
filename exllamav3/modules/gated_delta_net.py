@@ -14,6 +14,76 @@ from ..util.tensor import g_tensor_cache
 from .multilinear import SlicedMultiLinear
 import os
 
+# [GS] bcstats: opt-in BC CUDA-graph recapture counter (GS_BCSTATS=1).
+# Off by default: the vendor decode path runs byte-identical. Recapture = full
+# GraphCapture per GDN layer per slot rotation (gated_delta_net.cpp needs_configure),
+# keyed on id(recurrent-layer-state); this counts how often slots churn.
+_BC_STATS_ON = os.environ.get("GS_BCSTATS", "") == "1"
+_bc_stats = {"recapture": 0, "hist": 0, "shapes": {}}
+
+def _bc_stats_record(bsz, seqlen, history):
+    s = _bc_stats
+    s["recapture"] += 1
+    if history:
+        s["hist"] += 1
+    k = "%dx%d" % (bsz, seqlen)
+    s["shapes"][k] = s["shapes"].get(k, 0) + 1
+
+# [GS] bckeep: opt-in BC CUDA-graph keep (GS_BC_KEEP=1). Vendor configure_slot ends
+# with stage_key=0, so needs_configure re-fires EVERY save_history call and discards the
+# slot's CUDA graph. KEEP assigns a per-shape GENERATION counter bumped only when the
+# staging storage the graph bakes (spec_conv/beta/g data_ptr triple) changes; stage_key=gen
+# so a steady request keeps its graph (0 recapture) and a buffer move forces exactly one.
+# Default ON (opt out GS_BC_KEEP=0): vendor path byte-identical when off.
+_BC_KEEP_ON = os.environ.get("GS_BC_KEEP", "1") != "0"
+
+# [GS] bckeep: opt-in BC CUDA-graph keep (GS_BC_KEEP=1). Vendor configure_slot ends
+# with stage_key=0, so needs_configure re-fires EVERY save_history call and discards the
+# slot's CUDA graph. KEEP assigns a per-shape GENERATION counter bumped only when the
+# staging storage the graph bakes (spec_conv/beta/g data_ptr triple) changes; stage_key=gen
+# so a steady request keeps its graph (0 recapture) and a buffer move forces exactly one.
+# Default ON (opt out GS_BC_KEEP=0): vendor path byte-identical when off.
+_BC_KEEP_ON = os.environ.get("GS_BC_KEEP", "1") != "0"
+
+# [GS] GDN-GRAPH-EXEMPT: capture-mode eligibility exemption for the whole-forward graph lane
+# (EXL3_FWD_GRAPH_GDN_EXEMPT; sibling env convention of GS_BC_KEEP / EXL3_BC_GDN above, and of
+# _ENABLED in generator/fwd_graph.py:25). DEFAULT OFF ⇒ today's behaviour is untouched.
+# Why GDN is vetoed: the fused C++ decode tier at forward() below runs its OWN CUDA graph
+# (GraphCapture at exllamav3/exllamav3_ext/libtorch/gated_delta_net.cpp:381 and :629) and
+# alternates slots on host-side logic (gated_delta_net.h:196,202). Inside an OUTER whole-forward
+# capture (generator/fwd_graph.py) a nested capture is refused and that host alternation would
+# freeze, so the lane vetoes the module. When this knob is ON, a GDN forward that runs inside the
+# runner's capture window takes the TORCH path below instead of the fused tier: pure device-side
+# ops, no nested capture, no host-side slot rotation. That forcing is what makes exemption
+# legal, so it and the eligibility rule read ONE truth variable (gdn_capture_forcing): the rule
+# in fwd_graph.py cannot claim an exemption this module does not itself honour. Python-side
+# only — no .cpp/.cu touched. Correctness/capture-success is boot-pending; the CPU fence is
+# tests/cpu/moegraph_eligibility_test.py.
+_GDN_EAGER_UNDER_CAPTURE = os.environ.get("EXL3_FWD_GRAPH_GDN_EXEMPT", "0") != "0"
+
+
+def gdn_capture_forcing() -> bool:
+    """Truth variable consumed by BOTH the fused-tier branch in forward() and the eligibility
+    rule in generator/fwd_graph.py (GDN-GRAPH-EXEMPT). Off by default ⇒ today's veto stands."""
+    return _GDN_EAGER_UNDER_CAPTURE
+
+
+def _capture_forces_eager() -> bool:
+    """True only while THIS forward is being warmed for / baked into an outer capture: the
+    runner's capture window, or a stream that is actively capturing. Short-circuits on the
+    knob, so an off-knob boot pays nothing and every eager decode round keeps the fused tier."""
+    if not _GDN_EAGER_UNDER_CAPTURE:
+        return False
+    try:
+        if torch.cuda.is_available() and torch.cuda.is_initialized() \
+                and torch.cuda.is_current_stream_capturing():
+            return True
+    except Exception:  # no context / no device: fall through to the window check
+        pass
+    from ..generator.fwd_graph import in_capture_window  # lazy: no import cycle at load
+    return in_capture_window()
+
+
 # Sliced qkv+z projection bundle at decode for the split-projection GDN (Qwen3.5 / Qwen3.8 style):
 # one mgemm over equal-width column slices, see attn.py. EXL3_QKV_SLICE=0 disables it
 # (off by default on ROCm: the RDNA multi-matrix GEMVs do not take sliced bundles, which would fall back to
@@ -58,7 +128,7 @@ def _rewind_layers(layers, slot: int, last_history: int, num_tokens: int,
     that pass (batched_scan_replay, one launch per device and kernel geometry). A rewind of the
     whole pass (prefix 0) never happens: the first token of a pass is always kept"""
     prefix = last_history + 1 - num_tokens
-    replay = last_history > 0 and num_tokens > 0
+    replay = last_history > 0 and num_tokens > 0 and prefix >= 1
     if replay:
         assert spec_shape is not None and spec_row is not None, \
             "GDN rewind: history was recorded but the pass staged no scan inputs to replay"
@@ -67,8 +137,11 @@ def _rewind_layers(layers, slot: int, last_history: int, num_tokens: int,
     for l in layers:
         if isinstance(l, GDNLayerState):
             # l.device may be a plain string ("cuda:0") in some TP contexts rather than a
-            # torch.device, so normalize rather than assume a .index attribute
-            device_index = torch.device(l.device).index
+            # torch.device, so normalize rather than assume a .index attribute. Static per
+            # state object, so parse once (cut 21).
+            device_index = l.__dict__.get("_dev_idx")
+            if device_index is None:
+                device_index = l.__dict__["_dev_idx"] = torch.device(l.device).index
             cj = l.rewind_conv_job(slot, last_history, num_tokens)
             if cj is not None:
                 conv_by_device.setdefault(device_index, []).append(cj)
@@ -182,8 +255,14 @@ class GDNState:
         assert num_tokens >= 0, f"GDN rewind: negative num_tokens {num_tokens}"
         last_history = self.last_history
         if last_history > 0:
-            assert num_tokens <= last_history, \
-                f"GDN rewind: {num_tokens} tokens exceeds the recorded history of {last_history}"
+            # [GS] gdn-fulldiscard16c: a chunked sub-round stages cap = last_history + 1 rows
+            # (1 lead + cap-1 columns); a row that finished in an EARLIER sub-round commits
+            # nothing, so its full-window rollback rewinds the ENTIRE last pass. The pass wrote
+            # only the scratch row (base row untouched) and the conv rings, so a full discard
+            # needs the conv rewind but no scan replay and no parity flip.
+            assert num_tokens <= last_history + 1, \
+                f"GDN rewind: {num_tokens} tokens exceeds the recorded history of {last_history} (+1 full-discard)"
+            full_discard = num_tokens == last_history + 1
             args = (self.slot, last_history, num_tokens, self.spec_row, self.spec_shape,
                     self.base_row(), self.scratch_row())
             if not self.cache.model.loaded_tp:
@@ -191,8 +270,10 @@ class GDNState:
             else:
                 self.cache.model.tp_dispatch_all(mp_cache_recurrent_rewind, (id(self.cache),) + args)
             # The scratch row now holds the committed state: the whole pass, or the replayed
-            # accepted prefix. It becomes the base row
-            self.parity = 1 - self.parity
+            # accepted prefix. It becomes the base row. A full discard keeps the untouched
+            # base row as the committed state: no flip.
+            if not full_discard:
+                self.parity = 1 - self.parity
         self.position -= num_tokens
         self.last_history = 0
         self.spec_row = None
@@ -314,6 +395,10 @@ class GDNLayerState:
         # (bsz, tokens, token stride) of the pass the staging buffers currently hold
         self.spec_shape = None
         self.device = None
+        self.__dict__.pop("_scan_geom", None)
+        self.__dict__.pop("_dev_idx", None)
+        self.__dict__.pop("_stage_cache", None)
+        self.__dict__.pop("_y_pool", None)
         self.max_history = max_history
         self.max_batch_size = max_batch_size
         self.cache_id = cache_id
@@ -324,6 +409,10 @@ class GDNLayerState:
         assert self.device is None, "recurrent state dtype must be set before the state is allocated"
         assert dtype in (torch.float, torch.half), "recurrent state dtype must be float32 or float16"
         self.recurrent_state = torch.empty_like(self.recurrent_state, dtype = dtype)
+        self.__dict__.pop("_scan_geom", None)
+        self.__dict__.pop("_dev_idx", None)
+        self.__dict__.pop("_stage_cache", None)
+        self.__dict__.pop("_y_pool", None)
 
 
     def get_checkpoint_size(self):
@@ -351,6 +440,10 @@ class GDNLayerState:
         self.recurrent_state.zero_()
         self.spec_shape = None
         self.device = device
+        self.__dict__.pop("_scan_geom", None)
+        self.__dict__.pop("_dev_idx", None)
+        self.__dict__.pop("_stage_cache", None)
+        self.__dict__.pop("_y_pool", None)
 
 
     def free(self):
@@ -361,6 +454,10 @@ class GDNLayerState:
         self.spec_g = torch.empty_like(self.spec_g, device = "meta")
         self.spec_shape = None
         self.device = None
+        self.__dict__.pop("_scan_geom", None)
+        self.__dict__.pop("_dev_idx", None)
+        self.__dict__.pop("_stage_cache", None)
+        self.__dict__.pop("_y_pool", None)
 
 
     def clear(self, idx: int):
@@ -379,43 +476,67 @@ class GDNLayerState:
     def staged_views(self, bsz: int, seqlen: int):
         """The (bsz, seqlen, ...) conv output, beta and g buffers a speculative pass of that
         shape writes its scan inputs into (contiguous views over the staging rows), and the
-        record of that shape for the rewind"""
+        record of that shape for the rewind. Views over the persistent staging buffers are
+        static per (buffer, shape), so they are memoized (cut 22); the memo is dropped whenever
+        a staging buffer is reallocated (alloc/free/set_state_dtype)."""
         assert seqlen <= self.max_history + 1 and bsz <= self.max_batch_size, \
             f"speculative pass of {seqlen} tokens x {bsz} rows exceeds the cache's max_history {self.max_history} / max_batch_size {self.max_batch_size}"
-        n = bsz * seqlen
         self.spec_shape = (bsz, seqlen, 1)
-        return (
-            self.spec_conv[:n].view(bsz, seqlen, -1),
-            self.spec_beta[:n].view(bsz, seqlen, -1),
-            self.spec_g[:n].view(bsz, seqlen, -1),
-        )
+        cache = self.__dict__.get("_stage_cache")
+        if cache is None:
+            cache = self.__dict__["_stage_cache"] = {}
+        key = (bsz, seqlen)
+        views = cache.get(key)
+        if views is None:
+            n = bsz * seqlen
+            views = (
+                self.spec_conv[:n].view(bsz, seqlen, -1),
+                self.spec_beta[:n].view(bsz, seqlen, -1),
+                self.spec_g[:n].view(bsz, seqlen, -1),
+            )
+            cache[key] = views
+        return views
 
 
     def staged_step_views(self, bsz: int, step: int):
         """The (bsz, 1, ...) buffers step `step` of a pass fed one token at a time writes its scan
         inputs into (token-major rows), and the record of the pass so far for the rewind. Step 0
         is the same rows as a one-token pass, so it may run through the one-token speculative
-        graph slot"""
+        graph slot. View triples memoized per (buffer generation, bsz, step) — cut 22."""
         assert step <= self.max_history and bsz <= self.max_batch_size, \
             f"step {step} of a token-by-token speculative pass exceeds the cache's max_history {self.max_history} / max_batch_size {self.max_batch_size}"
         if step > 0:
             assert self.spec_shape == (bsz, step, bsz), \
                 f"step {step} continues a pass staged as {self.spec_shape}, expected ({bsz}, {step}, {bsz})"
-        a, b = step * bsz, (step + 1) * bsz
         self.spec_shape = (bsz, step + 1, bsz)
-        return (
-            self.spec_conv[a:b].view(bsz, 1, -1),
-            self.spec_beta[a:b].view(bsz, 1, -1),
-            self.spec_g[a:b].view(bsz, 1, -1),
-        )
+        cache = self.__dict__.get("_stage_cache")
+        if cache is None:
+            cache = self.__dict__["_stage_cache"] = {}
+        key = (bsz, step)
+        views = cache.get(key)
+        if views is None:
+            a, b = step * bsz, (step + 1) * bsz
+            views = (
+                self.spec_conv[a:b].view(bsz, 1, -1),
+                self.spec_beta[a:b].view(bsz, 1, -1),
+                self.spec_g[a:b].view(bsz, 1, -1),
+            )
+            cache[key] = views
+        return views
 
 
     def scan_geometry(self):
         """(kind, num_k_heads, num_v_heads, k_head_dim, v_head_dim, state_half): the replay
-        kernel's selection; every job of one batched_scan_replay launch shares it"""
-        m = self.module
-        kind = 2 if getattr(m, "kda", False) else (1 if getattr(m, "mamba2", False) else 0)
-        return kind, m.num_k_heads, m.num_v_heads, m.k_head_dim, m.v_head_dim, self.recurrent_state.dtype == torch.half
+        kernel's selection; every job of one batched_scan_replay launch shares it. Static for
+        the life of the state object, so it is computed once and memoized (cut 21: a rewind
+        walks every GDN layer per verify step)."""
+        geom = self.__dict__.get("_scan_geom")
+        if geom is None:
+            m = self.module
+            kind = 2 if getattr(m, "kda", False) else (1 if getattr(m, "mamba2", False) else 0)
+            geom = (kind, m.num_k_heads, m.num_v_heads, m.k_head_dim, m.v_head_dim, self.recurrent_state.dtype == torch.half)
+            self.__dict__["_scan_geom"] = geom
+        return geom
 
 
     def rewind_conv_job(self, slot: int, last_history: int, num_tokens: int):
@@ -425,8 +546,8 @@ class GDNLayerState:
         per layer in Python."""
         if last_history == 0:
             return None
-        assert 0 <= num_tokens <= last_history, \
-            f"GDN conv rewind: {num_tokens} tokens outside the recorded history of {last_history}"
+        assert 0 <= num_tokens <= last_history + 1, \
+            f"GDN conv rewind: {num_tokens} tokens outside the recorded history of {last_history} (+1 full-discard)"
         cs = self.conv_state
         cdim = self.module.conv_kernel_size
         p = cs.shape[-1] - num_tokens
@@ -1144,7 +1265,7 @@ class GatedDeltaNet(Module):
             core_attn_out, core_attn_out_f, qkv_xh, o_xh,
         )
         if history:
-            self.bc.set_stage_key(bsz, seqlen, True, id(rsl))
+            (None if _BC_KEEP_ON else self.bc.set_stage_key(bsz, seqlen, True, id(rsl)))  # [GS] histpool: entry already keyed by stage_key
 
     def project_qkvz_sliced(self, x: torch.Tensor, bsz: int, seqlen: int) -> tuple:
         """qkv and z projections as one sliced mgemm (fp32 outputs, like the Linears); m <= 32"""
@@ -1156,8 +1277,20 @@ class GatedDeltaNet(Module):
             x = torch.nn.functional.pad(x, (0, hidden - x.shape[-1]))
         x = x.contiguous().view(1, m, hidden)
         xh = torch.empty((mq.num_src, m, hidden), dtype = torch.half, device = x.device)
-        qkv = torch.empty((bsz, seqlen, self.qkv_proj.out_features), dtype = torch.float, device = x.device)
-        z = torch.empty((bsz, seqlen, self.z_proj.out_features), dtype = torch.float, device = x.device)
+        # [GS] decode-class static outputs: fresh empties churned mq.c_ptrs's pointer-key
+        # memo under varying live batch sizes (c_ptrs 8.4% of CPU wall under live
+        # serving) and every miss paid a pageable H2D sync. Bucketed statics
+        # (same mechanism as prealloc_qkvz_carrier above) keep pointers stable so the memo
+        # always hits. Consumers (conv/gated-delta/o_proj) finish before the next GDN site
+        # writes these tags on the same stream; mgemm writes all m rows, so no zeroing
+        # contract changes. Prefill sizes keep the per-call path.
+        if m <= 32:
+            dev = x.device
+            qkv = g_tensor_cache.get_bucketed(dev, m * self.qkv_proj.out_features, torch.float, "gdn_qkvz_qkv").view(bsz, seqlen, -1)
+            z = g_tensor_cache.get_bucketed(dev, m * self.z_proj.out_features, torch.float, "gdn_qkvz_z").view(bsz, seqlen, -1)
+        else:
+            qkv = torch.empty((bsz, seqlen, self.qkv_proj.out_features), dtype = torch.float, device = x.device)
+            z = torch.empty((bsz, seqlen, self.z_proj.out_features), dtype = torch.float, device = x.device)
         c_ptrs = mq.c_ptrs([qkv.view(m, -1), z.view(m, -1)])
         ext.exl3_mgemm(
             x,
@@ -1216,7 +1349,7 @@ class GatedDeltaNet(Module):
             qkv_xh, z_xh, o_xh,
         )
         if history:
-            self.bc.set_stage_key(bsz, seqlen, True, id(rsl))
+            (None if _BC_KEEP_ON else self.bc.set_stage_key(bsz, seqlen, True, id(rsl)))  # [GS] histpool: entry already keyed by stage_key
 
 
     @override
@@ -1315,17 +1448,51 @@ class GatedDeltaNet(Module):
             self.bc_split and save_state and
             recurrent_slots is not None and
             bsz >= 1 and seqlen >= 1 and _bc_slot_ok(bsz, seqlen) and
-            not spec_step
+            not spec_step and
+            # [GS] GDN-GRAPH-EXEMPT: inside an outer whole-forward capture this layer must
+            # not nest its own graph or freeze its host-side slot rotation, so it falls to the
+            # torch path below. Knob off (default) ⇒ _capture_forces_eager() is False ⇒ no change.
+            not _capture_forces_eager()
         ):
             stage_key = id(rsl) if save_history else 0
+            if _BC_KEEP_ON and save_history:
+                # [GS] histpool: stable id per staging buffer TRIPLE (what the graph bakes).
+                # Distinct jobs -> distinct keys -> distinct pooled slots; revisiting a buffer
+                # hits its entry with zero reconfigure. Keys start at 1 (0 reserved for
+                # non-history). Allocator churn clears the map: a forced reconfigure is safe.
+                _bc_sk = self.__dict__.setdefault("_bc_stage_key", {})
+                _bc_sp = (rsl.spec_conv.data_ptr(), rsl.spec_beta.data_ptr(), rsl.spec_g.data_ptr())
+                sk = _bc_sk.get(_bc_sp)
+                if sk is None:
+                    if len(_bc_sk) > 512:
+                        _bc_sk.clear()
+                    sk = len(_bc_sk) + 1
+                    _bc_sk[_bc_sp] = sk
+                stage_key = sk
             if self.bc.needs_configure(bsz, seqlen, save_history, stage_key):
+                if _BC_STATS_ON:
+                    _bc_stats_record(bsz, seqlen, save_history)
                 if self.kda:
                     self._bc_configure_slot_kda(bsz, seqlen, save_history, rsl)
                 else:
                     self._bc_configure_slot(bsz, seqlen, save_history, rsl)
             if save_history:
                 stage(bsz, seqlen)   # records the pass shape for the rewind (step 0 shares the one-token slot's rows)
-            y = torch.empty_like(x, dtype = self.out_dtype or torch.half)
+            # Output buffer pooled per (shape, dtype): the consumer (o_proj/residual) runs on the
+            # same stream within this forward, so same-stream ordering makes reuse as safe as the
+            # allocator's own immediate reuse of freed blocks (cut 23: removes one allocator
+            # acquisition per GDN layer per step under the production allocator-lock contention).
+            y_dtype = self.out_dtype or torch.half
+            pool = self.__dict__.setdefault("_y_pool", {})
+            # Key must pin the full layout contract the consumer relies on (shape AND strides AND
+            # device): a same-shape tensor with different strides/device must never reuse a buffer
+            # allocated for another layout (cut 23 fix).
+            ykey = (x.shape, y_dtype, x.device, x.stride())
+            y = pool.get(ykey)
+            if y is None:
+                if len(pool) > 8:
+                    pool.clear()
+                y = pool[ykey] = torch.empty_like(x, dtype = y_dtype)
             self.bc.run_bszN(x, y, conv_state, recurrent_state, recurrent_slots, slots_scan, save_history, slots_scan_in)
             if self.tp_reduce:
                 self.tp_collect(params["backend"], y)
