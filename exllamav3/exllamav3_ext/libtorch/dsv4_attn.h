@@ -53,7 +53,7 @@ struct BC_DSV4Attention
 
     // Per-slot state (baked): SWA ring + compressor state + device position scalars. The
     // pools are the shared paged cache tensors (flat (pages * epp, D) views), addressed
-    // through pool_bt: a per-job block-table STATIC whose content the python owner
+    // through pool_bt: a per-job block-table STATIC whose content the python user
     // refreshes each step (fixed pointer, so the graphs never patch it)
     at::Tensor ring;             // (ring_rows, D)
     c10::optional<at::Tensor> comp_buf_kv, comp_buf_gate, comp_ovl, pool_c, pool_r;
@@ -200,7 +200,7 @@ struct BC_DSV4Attention
 // Whole-attention-step graph for BATCHED DSA decode: B jobs x S tokens in one transition,
 // graphs keyed (B - 1, S - 1). Fully device-driven: per-job state (position, window floor,
 // ring base, entry count, slot, k_len) lives in one (6, MAX_B) int32 device array written
-// once per step by the python owner, the paged-pool block tables in a (MAX_B, num_pages)
+// once per step by the python user, the paged-pool block tables in a (MAX_B, num_pages)
 // static, and every kernel indexes its job's row in-kernel (MULTIROW Triton variants,
 // grid.y-batched compress/append, per-row top-k bounds). The ONLY parameter patched per
 // replay is the input pointer. Regimes are unified: scoring + top-k runs for all CSA rows

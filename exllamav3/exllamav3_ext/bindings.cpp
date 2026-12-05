@@ -3,6 +3,7 @@
 #include <torch/extension.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
+#include <ATen/cuda/CUDAContext.h>        // current stream handle, for the persisting-L2 window
 
 #include "stloader.h"
 #include "cuda_host.h"
@@ -35,8 +36,11 @@
 #include "quant/exl3_kernel_map.cuh"
 #include "quant/util.cuh"
 #include "quant/exl3_devctx.cuh"
+#include "quant/exl3_l2win.cuh"
+#include "inkling/fa_prefill_torch.cuh"
 #include "quant/exl3_moe.cuh"
 #include "quant/exl3_moe_coop.cuh"
+#include "moe_group/moe_group_ext.cuh"      // INKLING-MOE-GROUPED: two-launch multi-token tier
 
 #include "generator/strings.h"
 #include "generator/staging.h"
@@ -84,6 +88,7 @@
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
 {
+    exl3_device_banner();     // INKLING-DEVICEPROP: once per process, at module init, before any model load
     // Optional kernel families; Python checks these before taking a path that needs them. hgemm_f16acc is left
     // out of ROCm builds (util/cuda_flags.py, HIP_EXCLUDED_SOURCES) with its bindings below: it serves GeForce
     // parts, whose fp32-accumulate MMA runs at half rate, while RDNA's hgemm goes through the WMMA GEMM
@@ -209,6 +214,41 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("g_get_cc", &g_get_cc, "g_get_cc");
     m.def("g_get_num_sms", &g_get_num_sms, "g_get_num_sms");
     m.def("g_get_smem_max", &g_get_smem_max, "g_get_smem_max");
+    // Persisting-L2 window (infer_params.inkling_attn_l2win). arm: records the served shapes and
+    // takes the device carve through DevCtx, returning the bytes the device accepted (0 = declined,
+    // reason via exl3_l2win_refusal). stream: steers the CURRENT CUDA stream's accesses over the
+    // given row span onto that carve. Torch owns stream creation, so a Python caller cannot hand a
+    // cudaStream_t to a binding; the current stream of the calling thread is the handle the decode
+    // attention actually runs on, including inside `with torch.cuda.stream(s)` and a graph capture.
+    m.def("exl3_l2win_arm", [](int64_t device, int64_t h, int64_t kvh, int64_t d, int64_t rel_extent)
+    {
+        exl3_l2win_arm((int) device, L2WinShapes { (int) h, (int) kvh, (int) d, (int) rel_extent });
+        return (int64_t) DevCtx::instance().get_l2win_carve((int) device);
+    }, "exl3_l2win_arm", py::arg("device"), py::arg("h"), py::arg("kvh"), py::arg("d"), py::arg("rel_extent"));
+    m.def("exl3_l2win_stream", [](int64_t device, int64_t hot_base, int64_t rows)
+    {
+        return exl3_l2win_stream((int) device,
+                                 (uintptr_t) at::cuda::getCurrentCUDAStream().stream(),
+                                 (uintptr_t) hot_base, (int) rows);
+    }, "exl3_l2win_stream", py::arg("device"), py::arg("hot_base"), py::arg("rows"));
+    m.def("exl3_l2win_refusal", [](int64_t device)
+    {
+        return std::string(exl3_l2win_refusal((int) device));
+    }, "exl3_l2win_refusal", py::arg("device"));
+    // Inkling 2 sm_89 flash-prefill attention (infer_params.inkling_attn_flashprefill): ask for a
+    // pass's plan (every tile, stage and shared-memory number derived from the served shapes and
+    // the device's own limits), then launch it. The launch returns 0 instead of raising when the
+    // pass is not one the kernel serves, so the Python seam falls back to the fused path; the
+    // reason for the last decline is exl3_inkling_fa_reason().
+    m.def("exl3_inkling_fa_plan", &exl3_inkling_fa_plan, "exl3_inkling_fa_plan",
+          py::arg("h"), py::arg("kvh"), py::arg("d"), py::arg("rel_extent"), py::arg("T"),
+          py::arg("S"), py::arg("smem_budget") = 0, py::arg("device") = 0);
+    m.def("exl3_inkling_fa_prefill", &exl3_inkling_fa_prefill, "exl3_inkling_fa_prefill",
+          py::arg("q"), py::arg("k"), py::arg("v"), py::arg("rel"), py::arg("sink"),
+          py::arg("qpos"), py::arg("kpos"), py::arg("o"), py::arg("nfin"), py::arg("scale"),
+          py::arg("rel_extent"), py::arg("smem_budget") = 0);
+    m.def("exl3_inkling_fa_reason", &exl3_inkling_fa_reason, "exl3_inkling_fa_reason");
+    m.def("g_get_l2win_carve", &g_get_l2win_carve, "g_get_l2win_carve");
     m.def("exl3_gemv_int8_max_k", &exl3_gemv_int8_max_k, "exl3_gemv_int8_max_k");
     m.def("exl3_moe_cpu_make_layer", &exl3_moe_cpu_make_layer, "exl3_moe_cpu_make_layer");
     m.def("exl3_moe_cpu_free_layer", &exl3_moe_cpu_free_layer, "exl3_moe_cpu_free_layer");
@@ -366,6 +406,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           py::arg("x"), py::arg("token_sorted"), py::arg("seg_start"), py::arg("seg_count"),
           py::arg("out"), py::arg("cmax") = 0);
     m.def("exl3_moe_coop", &exl3_moe_coop, "exl3_moe_coop");
+    // INKLING-MOE-GROUPED: the two grouped launches + their refusal reason (Inkling 2 MoE,
+    // eager multi-token regime; infer_params.inkling_moe_grouped_ext defaults OFF)
+    m.def("exl3_moe_group_gu", &moe_group::exl3_moe_group_gu, "exl3_moe_group_gu");
+    m.def("exl3_moe_group_down", &moe_group::exl3_moe_group_down, "exl3_moe_group_down");
+    m.def("exl3_moe_group_reason", &moe_group::exl3_moe_group_reason, "exl3_moe_group_reason");
 
     m.def("bighead_attn", &bighead_attn, "bighead_attn");
     m.def("bighead_attn_paged", &bighead_attn_paged, "bighead_attn_paged");

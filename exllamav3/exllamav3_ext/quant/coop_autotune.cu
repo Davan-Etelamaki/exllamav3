@@ -648,6 +648,45 @@ bool CoopKernelAutotuner::launch_locked
     return true;
 }
 
+namespace {
+
+// Deterministic config for an autotune cache-miss that lands INSIDE a CUDA graph
+// capture. tune() times candidates with cudaStreamSynchronize/cudaEventSynchronize, which is
+// illegal under capture and invalidated whole-forward graphs (observed:
+// cudaErrorStreamCaptureInvalidated at coop_autotune.cu measure_stage sync; the SDFAST W=9 fast
+// round introduced a new mgemm shape whose first occurrence was in-capture). Mirror tune()'s
+// FIRST expanded candidate for the first base candidate - same enumeration rules, no sync, no
+// events, no thrash buffer, no disk write - and do NOT insert into launch_cache, so a later
+// eager round with the same shape still gets a real tune: eager behavior stays byte-identical.
+CoopAutotuneLaunch capture_fallback
+(
+    const std::vector<CoopAutotuneCandidate>& base_candidates,
+    size_t numel_B
+)
+{
+    TORCH_CHECK(!base_candidates.empty(), "CoopKernelAutotuner: no candidates for capture fallback");
+    const CoopAutotuneCandidate& base = base_candidates[0];
+    TORCH_CHECK(base.kernel, "CoopKernelAutotuner: null capture fallback kernel");
+    TORCH_CHECK(base.block_dim > 0, "CoopKernelAutotuner: invalid capture fallback block_dim");
+    TORCH_CHECK(base.max_num_sms > 0, "CoopKernelAutotuner: invalid capture fallback max_num_sms");
+
+    int total_tiles = (int) numel_B / base.block_dim / 16;
+    int max_concurrency = MAX(base.max_concurrency, 1);
+    int total_sms = base.total_sms > 0 ? base.total_sms : base.max_num_sms;
+
+    if (max_concurrency > 1 || base.max_num_sms == 1)
+        return { base.kernel, base.block_dim, 1, MAX(MIN(total_sms, max_concurrency), 1), base.tag };
+
+    int min_num_sms = MAX(2, MIN(total_tiles / 32, base.max_num_sms) / max_concurrency / 2 * 2);
+    return
+    {
+        base.kernel, base.block_dim, min_num_sms,
+        MAX(MIN(total_sms / min_num_sms, max_concurrency), 1), base.tag
+    };
+}
+
+}  // namespace
+
 CoopAutotuneLaunch CoopKernelAutotuner::launch
 (
     uint64_t hash,
@@ -678,6 +717,36 @@ CoopAutotuneLaunch CoopKernelAutotuner::launch
             stream
         ));
         return launch_config;
+    }
+
+    {
+        // cache-miss inside an active capture: deterministic fallback, never tune()
+        // (tune() synchronizes the stream and would invalidate the capture; see capture_fallback).
+        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+            cap_status != cudaStreamCaptureStatusNone)
+        {
+            static bool logged = false;
+            if (!logged)
+            {
+                logged = true;
+                fprintf(stderr, "[GS-C-CAPGUARD] autotune miss during graph capture: "
+                        "deterministic fallback config, tune() skipped (one line per process)\n");
+                fflush(stderr);
+            }
+            launch_config = capture_fallback(candidates, numel_B);
+            raise_smem_limit(launch_config.kernel, smem);
+            cuda_check(EXL3_COOP_LAUNCH
+            (
+                launch_config.kernel,
+                dim3(launch_config.num_sms, 1, launch_config.concurrency),
+                launch_config.block_dim,
+                kernel_args,
+                smem,
+                stream
+            ));
+            return launch_config;
+        }
     }
 
     {

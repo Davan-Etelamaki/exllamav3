@@ -110,6 +110,21 @@ bool quantize_tiles_use_optimized(int major, int minor, int K, int cb)
     return false;
 }
 
+// EXL3_FAST_QUANT=1 opts into the fast K = 2..4 tile path (quantize_tiles_fast.cuh): tighter
+// bit-packed history (2 bits/edge at K = 2, 4 bits/edge at K = 3/4), branchless half2 minima,
+// 8-wide output groups and a parallel backward decode. Default off; the layouts are reported to
+// Python through quantize_tiles_scratch so they always agree, same as EXL3_QT_OPTIMIZED above
+bool quantize_tiles_use_fast(int K, int cb)
+{
+#if defined(USE_ROCM)
+    return false;
+#else
+    if (K < 2 || K > 4) return false;
+    const char* env = std::getenv("EXL3_FAST_QUANT");
+    return env && env[0] == '1';
+#endif
+}
+
 // Row lengths the launch-length instances take: even (the two passes meet at L / 2), and long enough that a
 // 16-bit state never wraps onto itself at K = 1
 static bool qt_row_length_ok(int L)
@@ -123,16 +138,40 @@ static bool qt_row_length_ok(int L)
 struct QtLaunch
 {
     bool optimized;
+    bool fast;
     fp_quantize_tiles_kernel kernel;
     int num_threads;
     int shmem;
     int blocks_per_sm;
 };
 
+// Bytes of packed history per tile row for the fast path: K = 2 stores 2 bits/edge, K = 3/4 4 bits/edge
+static int qt_fast_history_bytes(int K, int L)
+{
+    return L * (65536 >> K) / (K == 2 ? 4 : 2);
+}
+
+static fp_quantize_tiles_kernel qt_fast_instance(int K, int cb)
+{
+    switch (K * 4 + cb)
+    {
+        case 2 * 4 + 0: return quantize_tiles_fast_kernel_k2_cb0();
+        case 2 * 4 + 1: return quantize_tiles_fast_kernel_k2_cb1();
+        case 2 * 4 + 2: return quantize_tiles_fast_kernel_k2_cb2();
+        case 3 * 4 + 0: return quantize_tiles_fast_kernel_k3_cb0();
+        case 3 * 4 + 1: return quantize_tiles_fast_kernel_k3_cb1();
+        case 3 * 4 + 2: return quantize_tiles_fast_kernel_k3_cb2();
+        case 4 * 4 + 0: return quantize_tiles_fast_kernel_k4_cb0();
+        case 4 * 4 + 1: return quantize_tiles_fast_kernel_k4_cb1();
+        default:        return quantize_tiles_fast_kernel_k4_cb2();
+    }
+}
+
 static QtLaunch qt_launch(int device, int K, int cb, int L)
 {
     const auto* props = at::cuda::getDeviceProperties(device);
     const bool optimized = quantize_tiles_use_optimized(props->major, props->minor, K, cb);
+    const bool fast = optimized && L == 256 && quantize_tiles_use_fast(K, cb);
     const int edges = 65536 >> K;
     const int cost_arrays = optimized ? (K == 1 ? 1 : 2) : (K >= QT_SHARED_COSTS_MIN_K ? 2 : 0);
     // The costs-only layout (ROCm) drops the staged input tile and the argmin scratch from the
@@ -141,7 +180,7 @@ static QtLaunch qt_launch(int device, int K, int cb, int L)
         + (optimized && QT_OPTIMIZED_COSTS_ONLY ? 0 : L * sizeof(half) + 64 + 128);
     const auto& instances = optimized ? quantize_tiles_optimized_instances : quantize_tiles_kernel_instances;
     const auto& instances_row = optimized ? quantize_tiles_optimized_instances_row : quantize_tiles_kernel_instances_row;
-    auto kernel = L == 256 ? instances[K - 1 + 8 * cb] : instances_row[K - 1];
+    auto kernel = L == 256 ? (fast ? qt_fast_instance(K, cb) : instances[K - 1 + 8 * cb]) : instances_row[K - 1];
 #if defined(USE_ROCM)
     // Fail with a usable message rather than the attribute call's generic CUDA error
     TORCH_CHECK(shmem <= (int) props->sharedMemPerBlock,
@@ -153,19 +192,20 @@ static QtLaunch qt_launch(int device, int K, int cb, int L)
     cuda_check(cudaFuncGetAttributes(&attr, kernel));
     int blocks_per_sm;
     cuda_check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_sm, kernel, attr.maxThreadsPerBlock, shmem));
-    return {optimized, kernel, attr.maxThreadsPerBlock, shmem, blocks_per_sm};
+    return {optimized, fast, kernel, attr.maxThreadsPerBlock, shmem, blocks_per_sm};
 }
 
 // For the Python scratch allocation: whether the dense specialization runs for this configuration
-// (byte / bit history layout) and the number of tiles one wave keeps resident
-std::tuple<bool, int64_t> quantize_tiles_scratch(int device, int K, bool mcg, bool mul1, int L)
+// (byte / bit history layout), whether the fast packed-history path is selected, and the number of
+// tiles one wave keeps resident
+std::tuple<bool, bool, int64_t> quantize_tiles_scratch(int device, int K, bool mcg, bool mul1, int L)
 {
     const c10::cuda::CUDAGuard device_guard(device);
     TORCH_CHECK(K >= 1 && K <= 8, "quantize_tiles_scratch: K must be 1..8");
     TORCH_CHECK(L == 256 || (qt_row_length_ok(L) && mul1),
                 "quantize_tiles_scratch: tile length must be 256, or an even row length with the mul1 codebook");
     auto launch = qt_launch(device, K, mul1 ? 2 : mcg ? 1 : 0, L);
-    return {launch.optimized, (int64_t) launch.blocks_per_sm * DevCtx::instance().get_num_sms(device)};
+    return {launch.optimized, launch.fast, (int64_t) launch.blocks_per_sm * DevCtx::instance().get_num_sms(device)};
 }
 
 
@@ -216,6 +256,7 @@ void quantize_tiles
     cuda_check(cudaGetDevice(&device));
     const auto launch = qt_launch(device, K, cb, L);
     const bool optimized = launch.optimized;
+    const bool fast = launch.fast;
     const auto kernel = launch.kernel;
     const int num_threads = launch.num_threads;
     const int shmem = launch.shmem;
@@ -225,9 +266,10 @@ void quantize_tiles
     {
         TORCH_CHECK(temp_edges.scalar_type() == at::kByte || temp_edges.scalar_type() == at::kShort,
                     "quantize_tiles optimized history must be byte or short storage");
-        TORCH_CHECK(reinterpret_cast<uintptr_t>(temp_edges.data_ptr()) % (K == 1 ? 4 : 2) == 0,
+        // The fast K = 3 kernel stores 4-bit history through uint32, K = 2/4 through uint16
+        TORCH_CHECK(reinterpret_cast<uintptr_t>(temp_edges.data_ptr()) % (fast && K == 3 ? 4 : (K == 1 ? 4 : 2)) == 0,
                     "quantize_tiles history has insufficient alignment");
-        const int history_bytes = L * edges / (K == 1 ? 8 : 1);
+        const int history_bytes = fast ? qt_fast_history_bytes(K, L) : L * edges / (K == 1 ? 8 : 1);
         scratch_tiles = temp_edges.numel() * temp_edges.element_size() / history_bytes;
     }
     else
