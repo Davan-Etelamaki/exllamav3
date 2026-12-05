@@ -42,9 +42,79 @@ MTILE_T1, MTILE_T2 = 16, 32
 # Fused-kernel row capacity per expert when the wide tiles apply: with them the fused kernel
 # beats the batched reconstruct tier up to 256 rows (Qwen3.8 4k chunk: 128 -> 256 rows +3%)
 FUSED_ROWS_WIDE = int(os.environ.get("EXL3_MOE_FUSED_ROWS_WIDE", 256))
+# Default 256 is decode-shaped, so a prefill round above it falls to the batched tier whose
+# module calls expert_count.tolist() = one device-wide CPU sync per layer per round.
+# 8192 rows covers governor-range rounds (<=819 tokens at top_k 10) for ~768 MB shared fp16
+# scratch (12 MB per 128 rows). EXL3_MOE_FUSED_ROWS_WIDE=256 restores the vendor path.
+
 # Deterministic (slot + gather) accumulation for the fused kernel's outputs; EXL3_MOE_FUSED_DET=0
 # restores the atomic adds
 FUSED_DET = os.environ.get("EXL3_MOE_FUSED_DET", "1") != "0"
+
+# Routegraph: capture the all-fused MoE routing prelude (shift/valid, argsort, gathers,
+# bincount, inv_order, device slot tables) into ONE CUDA graph per (A=top_k*num_tokens, E,
+# first). The eager prelude issues ~8 tiny launches per MoE layer per step; replay costs
+# 2 copy-ins + one graph launch. Only used on the all-fused fast path (no host expert
+# counts); any capture failure falls back to eager, sticky. EXL3_ROUTE_GRAPH=0 disables.
+_ROUTE_GRAPH = os.environ.get("EXL3_ROUTE_GRAPH", "1") != "0"
+_RG_MAX_A = int(os.environ.get("EXL3_ROUTE_GRAPH_MAX_A", 65536))  # cover A_rt beyond fused_rows
+# One graph per distinct (A_rt, experts, routing_first) per layer, and A_rt walks many values under mixed
+# batch load, so an unbounded cache grows until the driver refuses cuMemAddressReserve.
+# Bounded FIFO keeps the working shapes and caps the rest.
+_RG_MAX_CACHED = max(1, int(os.environ.get("EXL3_ROUTE_GRAPH_MAX_CACHED", 4)))
+# A capture failure is process-wide news, not per-key: once the address space is gone, every other layer's
+# attempt fails the same way and each retry burns more of it. Matches ForwardGraphRunner's disable rule.
+_RG_STATE = {"disabled": False}
+import logging
+logger = logging.getLogger(__name__)
+
+class _RoutingGraph:
+    def __init__(self, sel, w, num_tokens, top_k, E, first, device):
+        self.sel_in = torch.empty_like(sel)
+        self.w_in   = torch.empty_like(w)
+        self.num_tokens, self.top_k, self.E, self.first = num_tokens, top_k, E, first
+        s = torch.cuda.Stream()
+        s.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s):
+            for _ in range(3):
+                self.sel_in.copy_(sel)
+                self.w_in.copy_(w)
+                self._prelude()
+        torch.cuda.current_stream().wait_stream(s)
+        self.g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self.g):
+            self.outs = self._prelude()
+
+    def _prelude(self):
+        E, first = self.E, self.first
+        if first is None:
+            local = self.sel_in
+        else:
+            local = self.sel_in - first
+            valid = (local >= 0) & (local < E)
+            local = torch.where(valid, local, torch.full_like(local, E))
+        order = local.argsort()
+        # Capture-safe token index. buffered_interleaved_arange keeps a CPU-side master and
+        # copies per device, which kills CUDA graph capture at every size. ft[order] ==
+        # order // top_k exactly for the interleaved arange, so compute it on-device with no
+        # host dependency.
+        token_sorted  = order.div(self.top_k, rounding_mode = "floor")
+        weight_sorted = self.w_in[order]
+        # bincount copies a CPU scalar during graph capture; scatter_add_ is capture-safe
+        expert_count  = torch.zeros(E + 1, dtype = torch.int64, device = local.device)
+        expert_count.scatter_add_(0, local, torch.ones_like(local))
+        A = local.shape[0]
+        inv_order = torch.empty_like(order).scatter_(0, order, torch.arange(A, device = self.sel_in.device))
+        expert_start = torch.cumsum(expert_count, 0) - expert_count
+        tables = torch.stack([expert_start, expert_start, (expert_count > 0).long()])
+        return local, token_sorted, weight_sorted, expert_count, inv_order, tables
+
+    def run(self, sel, w):
+        self.sel_in.copy_(sel, non_blocking = True)
+        self.w_in.copy_(w, non_blocking = True)
+        self.g.replay()
+        return self.outs
+
 
 @dataclass
 class FusedBuffers:
@@ -1318,19 +1388,73 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 # Token indices corresponding to each flattened assignment
                 flat_token = buffered_interleaved_arange(num_tokens, top_k, device = y.device)
 
-                # Map to local expert ids whenever this module holds a slice (TP shard or
-                # CPU expert split), not only in the multi-device routing case
-                if self.num_local_experts == self.num_experts:
-                    flat_expert_local = flat_expert_global
-                else:
-                    flat_expert_local = flat_expert_global - self.routing_first
-                    valid = (flat_expert_local >= 0) & (flat_expert_local < E)
-                    flat_expert_local = torch.where(valid, flat_expert_local, torch.full_like(flat_expert_local, E))
+                # Routegraph: on the all-fused fast path replay one captured CUDA graph
+                # instead of ~8 tiny eager launches per MoE layer per step.
+                # Sticky eager fallback on any failure.
+                graph_route = False
+                planner_route = False
+                A_rt = num_tokens * top_k
+                # cpu_split_first no longer excludes the graph: the prelude is pure-device
+                # routing (same mapping as the eager branch below), and a live py-spy profile
+                # showed the eager argsort+bincount glue at 20% of decode wall
+                # precisely because the CPU-split model failed this gate every layer.
+                # The fused_rows cap protected the KERNEL's per-expert row capacity, not the
+                # graph. Above fused_rows the graph still supplies mapped/sorted/counted
+                # routing (planner_route); the eager CPU tier planner then runs unchanged.
+                if (
+                    not _RG_STATE["disabled"] and _ROUTE_GRAPH and
+                    self.fused_mode_buffers is not None and A_rt <= _RG_MAX_A
+                ):
+                    _rgc = self.__dict__.setdefault("_route_graphs", {})
+                    _rgk = (A_rt, self.num_local_experts, self.routing_first)
+                    rg = _rgc.get(_rgk)
+                    if rg is False:
+                        rg = None
+                    elif rg is None:
+                        try:
+                            _first = None if self.num_local_experts == self.num_experts else self.routing_first
+                            rg = _RoutingGraph(flat_expert_global, flat_weight, num_tokens, top_k,
+                                               E, _first, y.device)
+                            _rgc[_rgk] = rg
+                            while len(_rgc) > _RG_MAX_CACHED:
+                                _rgc.pop(next(iter(_rgc)), None)
+                        except Exception as e:
+                            # Once per process, not once per key: after the address space is exhausted every
+                            # other layer's attempt fails the same way, and each retry spends more of it.
+                            if not _RG_STATE["disabled"]:
+                                _RG_STATE["disabled"] = True
+                                logger.warning(f"MoE routing graph disabled for this process "
+                                               f"(A_rt={A_rt}): {type(e).__name__}: {e}")
+                            _rgc[_rgk] = False
+                            rg = None
+                    if rg is not None:
+                        try:
+                            flat_expert_local, token_sorted, weight_sorted, expert_count, \
+                                inv_order_rg, tables_rg = rg.run(flat_expert_global, flat_weight)
+                            if A_rt <= self.fused_rows:
+                                graph_route = True
+                            else:
+                                planner_route = True
+                        except Exception as e:
+                            logger.warning(f"MoE routing graph replay failed for A_rt={A_rt}, going "
+                                           f"eager: {type(e).__name__}: {e}")
+                            _rgc[_rgk] = False
+                            rg = None
 
-                # Group once by local expert id (including sentinel for expert-P mode)
-                order = flat_expert_local.argsort()
-                token_sorted = flat_token[order]
-                weight_sorted = flat_weight[order]
+                if not graph_route and not planner_route:
+                    # Map to local expert ids whenever this module holds a slice (TP shard or
+                    # CPU expert split), not only in the multi-device routing case
+                    if self.num_local_experts == self.num_experts:
+                        flat_expert_local = flat_expert_global
+                    else:
+                        flat_expert_local = flat_expert_global - self.routing_first
+                        valid = (flat_expert_local >= 0) & (flat_expert_local < E)
+                        flat_expert_local = torch.where(valid, flat_expert_local, torch.full_like(flat_expert_local, E))
+
+                    # Group once by local expert id (including sentinel for expert-P mode)
+                    order = flat_expert_local.argsort()
+                    token_sorted = flat_token[order]
+                    weight_sorted = flat_weight[order]
 
                 # Count how many assignments per expert without a host sync (torch.bincount syncs to size its
                 # output). A token picks each expert at most once, so with no more rows than the fused
@@ -1342,7 +1466,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 expert_count = torch.zeros((E + 1,), dtype = torch.long, device = y.device)
                 expert_count.scatter_add_(0, flat_expert_local, torch.ones_like(flat_expert_local))
                 fused_ok = self.fused_mode_buffers is not None
-                if fused_ok and num_tokens <= self.fused_rows:
+                if fused_ok and num_tokens * top_k <= self.fused_rows:
                     expert_count_list = None
                     cnt = None
                 else:
@@ -1381,15 +1505,22 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 # what the atomic index_add_ path moved
                 scratch = tables = inv_order = None
                 if FUSED_DET and (fused_total or groups):
-                    inv_order = torch.empty_like(order).scatter_(
-                        0, order, torch.arange(A, device = order.device))
-                    if expert_count_list is None:
+                    if not graph_route and not planner_route:
+                        inv_order = torch.empty_like(order).scatter_(
+                            0, order, torch.arange(A, device = order.device))
+                    elif planner_route:
+                        # Graph-supplied inverse permutation, exact size
+                        inv_order = inv_order_rg
+                    if expert_count_list is None and not graph_route:
                         # Row num_ex of expert_count is the sentinel bucket for picks outside this
                         # module's expert slice (TP shard, CPU split). Its slots are never written,
                         # so the gather below is restricted to the first num_ex table rows
                         expert_start = torch.cumsum(expert_count, 0) - expert_count
                         tables = torch.stack([expert_start, expert_start, (expert_count > 0).long()])
                         n_slots = fused_total
+                    elif graph_route:
+                        # inv_order/tables are graph-static outputs
+                        inv_order, tables, n_slots = inv_order_rg, tables_rg, fused_total
                     else:
                         E1 = len(expert_count_list)
                         base = np.zeros(E1, dtype = np.int64)
@@ -1427,6 +1558,9 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                         multi_gate.K,
                         self.multi_up.K,
                         self.multi_down.K,
+                        None,  # Ks_gate: uniform-bitrate pack, no per-expert bitrate table
+                        None,  # Ks_up
+                        None,  # Ks_down
                         multi_gate.ptrs_trellis,
                         multi_gate.ptrs_suh,
                         multi_gate.ptrs_svh,
@@ -1558,6 +1692,9 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                             multi_gate.K,
                             self.multi_up.K,
                             self.multi_down.K,
+                            None,  # Ks_gate: uniform-bitrate pack, no per-expert bitrate table
+                            None,  # Ks_up
+                            None,  # Ks_down
                             multi_gate.ptrs_trellis,
                             multi_gate.ptrs_suh,
                             multi_gate.ptrs_svh,

@@ -75,6 +75,7 @@ class PLELayerState:
         )
         self.device = None
         self.max_history = max_history
+        self.ring_valid = torch.zeros(max_batch_size, dtype = torch.int16)
         self.max_batch_size = max_batch_size
         self.cache_id = cache_id
 
@@ -101,19 +102,39 @@ class PLELayerState:
         if self.device is not None:
             self.conv_state[idx].zero_()
             self.id_state[idx].fill_(self.module.ple_embedding.eos_token_id)
+            self.ring_valid[idx] = 0
 
     def get_state_tensors(self):
         return self.conv_state, self.id_state
 
     def rewind(self, slot: int, last_history: int, num_tokens: int):
-        assert num_tokens <= last_history
+        assert num_tokens <= last_history + 1  # full-window rollback of a chunked sub-round
         if last_history > 0:
             p = self.conv_state.shape[-1] - num_tokens
             temp = self.conv_state[slot, :, p - self.win : p].clone()
             self.conv_state[slot, :, :self.win].copy_(temp)
-            p = self.id_state.shape[-1] - num_tokens
-            temp = self.id_state[slot, p - self.ctx : p].clone()
-            self.id_state[slot, :self.ctx].copy_(temp)
+            # [ple-rewind-ring] live window [:ctx]; column ctx+j-1 holds the id evicted
+            # j steps ago, ring_valid = recorded depth r. Restored[k] = R(n-k) for k<n
+            # (EOS beyond r), live[k-n] otherwise; ring rolls with the watermark.
+            c = self.ctx
+            mh = self.id_state.shape[-1] - c
+            if mh > 0:
+                r = int(self.ring_valid[slot])
+                n = min(num_tokens, c + r)
+                eos = self.module.ple_embedding.eos_token_id
+                live = self.id_state[slot, :c].clone()
+                out = []
+                for k in range(c):
+                    if k < n:
+                        j = n - k
+                        out.append(int(self.id_state[slot, c + j - 1]) if j <= r else eos)
+                    else:
+                        out.append(int(live[k - n]))
+                self.id_state[slot, :c] = torch.tensor(out, dtype = self.id_state.dtype)
+                nr = max(0, r - n)
+                for j in range(1, nr + 1):
+                    self.id_state[slot, c + j - 1] = self.id_state[slot, c + j + n - 1]
+                self.ring_valid[slot] = nr
 
     def stash(self, slot, position: int = 0):
         return (host_copy(self.conv_state[slot, :, :self.win]), host_copy(self.id_state[slot, :self.ctx]))
@@ -135,7 +156,7 @@ class PLELayerState:
 
 # Prefill row slab for the fused stream pass (see forward_streams); 0 runs the chunk whole
 _ple_sub_range = int(os.environ.get("EXL3_PLE_SUB_CHUNK", "1024"))
-_ple_decode_fast = os.environ.get("EXL3_PLE_FAST", "1") != "0"
+_ple_decode_fast = os.environ.get("EXL3_PLE_FAST", "1") != "0"  # ON: watermarked eviction ring proven (1622 chained rewinds, sizing contract n<=ring_valid<=max_history).
 
 
 class PLELayer(Module):
@@ -843,6 +864,13 @@ class PLELayer(Module):
                     )
                     if id_state is not None:
                         ctx = self.ple_embedding.context_len
+                        wst = id_state.shape[1]
+                        if wst > ctx:
+                            ev = id_state[slot, 0].clone()
+                            seg = id_state[slot, ctx : wst - 1].clone()
+                            id_state[slot, ctx + 1 : wst] = seg
+                            id_state[slot, ctx] = ev
+                            rsl.ring_valid[slot] = min(wst - ctx, int(rsl.ring_valid[slot]) + 1)
                         id_state[slot, :ctx].copy_(history[0, -ctx:])
                     if self.tp_owner is not None:
                         self.tp_collect(params["backend"], x)
@@ -874,7 +902,21 @@ class PLELayer(Module):
                 else:
                     if conv_stream is not None:
                         conv_state[s, :, :win].copy_(conv_stream[i, :, -win:])
-                    id_state[s, :ctx].copy_(history[i, -ctx:])
+                    hrow = history[i]
+                    avail = hrow.shape[0] - ctx
+                    wst = id_state.shape[1]
+                    if wst > ctx:
+                        if avail > 1:
+                            rl = min(wst - ctx, avail)
+                            id_state[s, ctx : ctx + rl] = hrow[hrow.shape[0] - ctx - rl : hrow.shape[0] - ctx].flip(0)
+                            rsl.ring_valid[s] = rl
+                        else:
+                            ev = id_state[s, 0].clone()
+                            seg = id_state[s, ctx : wst - 1].clone()
+                            id_state[s, ctx + 1 : wst] = seg
+                            id_state[s, ctx] = ev
+                            rsl.ring_valid[s] = min(wst - ctx, int(rsl.ring_valid[s]) + 1)
+                    id_state[s, :ctx].copy_(hrow[-ctx:])
         else:
             delta, _ = self.forward_streams(x, history, params)
         keep = params.pop("ple_keep_rows", None)

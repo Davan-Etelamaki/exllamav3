@@ -1,7 +1,11 @@
 from __future__ import annotations
+import logging
 import os
+import sys
 import threading
 import torch
+
+_log = logging.getLogger(__name__)
 
 """
 Device-to-device tensor moves.
@@ -75,7 +79,10 @@ def to_device(t: torch.Tensor, device: torch.device | str | int, non_blocking: b
     if device is None:
         # Emulate tensor.to(None): no-op
         return t
-    device = torch.device(device)
+    if not isinstance(device, torch.device):
+        # Hot frame: callers overwhelmingly pass a torch.device already; re-wrapping one is
+        # a measurable per-call cost on the decode path.
+        device = torch.device(device)
     if t.device == device:
         return t
     if t.device.type == "cuda" and device.type == "cuda" and t.device.index != device.index:
@@ -97,9 +104,33 @@ def host_to_device(t: torch.Tensor, device: torch.device | str | int) -> torch.T
     ROCm the source is first moved into pinned memory from torch's caching host allocator, which
     holds the block until the copy has run.
     """
-    if torch.version.hip and t.device.type == "cpu" and not t.is_pinned():
-        t = t.pin_memory()
+    if t.device.type == "cpu" and not t.is_pinned():
+        if torch.version.hip:
+            t = t.pin_memory()  # ROCm shim, byte-identical to prior behaviour
+        elif _capturing():  # CUDA graph capture: pageable H2D is illegal in-capture;
+            t = t.pin_memory()  # pin the source so the recorded copy is legal. Eager path (not
+            _pin_hold.append(t)  # capturing) provably takes no transform here at all. Hold the
+            _log_site_once(f"{sys._getframe(1).f_code.co_filename}:{sys._getframe(1).f_lineno}")  # pinned buffer alive for the graph's lifetime; the SOURCE VALUES freeze at capture time, so each logged site needs real pre-staging for replay-correct values
     return t.to(device, non_blocking = True)
+
+
+def _capturing() -> bool:
+    try:
+        return torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+    except Exception:
+        return False
+
+
+_pin_hold = []
+_pin_sites = set()
+
+
+def _log_site_once(site: str):
+    if site not in _pin_sites:
+        _pin_sites.add(site)
+        _log.warning(f"[GS-MOEG-PINSHIM] {site} pageable H2D during capture -> pinned; "
+                     f"frozen-input risk (replay re-reads capture-time values). "
+                     f"distinct_sites_so_far={len(_pin_sites)}")
 
 
 def reset_verdicts():

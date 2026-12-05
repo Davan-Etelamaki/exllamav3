@@ -27,6 +27,24 @@ by the caller.
 """
 
 
+def _memo_ver(t: torch.Tensor):
+    """Version counter for a memo key, or None when the result must not be cached.
+
+    None is returned in two cases, both of which mean "cannot detect an in-place rewrite":
+      * we are inside InferenceMode -- anything we derive and keep would be an inference
+        tensor, and the load-time autosplit dummy forward runs there, so a kept entry would
+        poison the first real decode;
+      * t is itself an inference tensor, where reading _version raises outright (inference
+        tensors do not track a version counter).
+    Callers compute fresh and skip the memo when this returns None."""
+    if torch.is_inference_mode_enabled() or torch.is_inference(t):
+        return None
+    return t._version
+
+
+_LSA_ARM_PRINTED = False  # one LSA_ARM telemetry line per process, set by _lsa_arm
+
+
 def _rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
     """
     Partial rotary on the first cos.shape[-1] dims of x. cos/sin broadcast over head dims.
@@ -378,6 +396,46 @@ class QSAIndexer(Module):
                         SEQ = self.SEL_SLAB, MULTIROW = 0, BLOCK = 256,
                     )
 
+    def _lsa_arm(self, t_visible: int) -> bool:
+        """Prefilter armed for this call: switch on AND enough visible blocks for the
+        level-1 pass to pay (modules/lsa_prefilter.py; InferParams.lsa_prefilter*).
+        Emits the LSA_ARM line once per process the first time any selection seam is
+        armed, so an armed engine is observable in server logs: an armed path with no
+        print is indistinguishable from an inert one."""
+        ip = self.config.infer_params
+        armed = bool(ip.lsa_prefilter and t_visible >= ip.lsa_prefilter_min_pools
+                     and ip.lsa_prefilter_bucket >= 2 and ip.lsa_prefilter_top_p >= 1)
+        global _LSA_ARM_PRINTED
+        if armed and not _LSA_ARM_PRINTED:
+            _LSA_ARM_PRINTED = True
+            print(f"LSA_ARM prefilter armed: visible_blocks={t_visible} "
+                  f"min_pools={ip.lsa_prefilter_min_pools} bucket={ip.lsa_prefilter_bucket} "
+                  f"top_p={ip.lsa_prefilter_top_p}", flush = True)
+        return armed
+
+    def _lsa_select_rows(
+        self,
+        q_rows: torch.Tensor,      # (R, H, dk) roped indexer queries
+        pool_vis: torch.Tensor,    # (T, dk) visible pooled block vectors, contiguous in block order
+        pos0: int,
+        T: int,
+    ) -> torch.Tensor:
+        """LSA-style two-level selection for one sequence's rows, emitting (R, k_pad())
+        int32 token ids in sequence space, -1 padded — the same contract as the dense
+        selection kernels. Pure torch (CPU/GPU); a fused kernel variant is follow-up."""
+        from . import lsa_prefilter as pf
+        ip = self.config.infer_params
+        R = q_rows.shape[0]
+        dev = q_rows.device
+        qpos = pos0 + torch.arange(R, device = dev, dtype = torch.int64)
+        nbq = torch.minimum((qpos + 1) // self.compress_ratio, torch.full_like(qpos, T))
+        sel, _ = pf.prefilter_select(
+            q_rows.float(), pool_vis.float(), nbq, self.block_topk,
+            ip.lsa_prefilter_bucket, ip.lsa_prefilter_top_p, self.scale,
+        )
+        tok = pf.select_tokens(sel, nbq, qpos, self.compress_ratio, self.k_pad())
+        return tok.to(torch.int32)
+
     def select_indices(
         self,
         q_idx: torch.Tensor,
@@ -396,9 +454,13 @@ class QSAIndexer(Module):
         nb = pooled.shape[1]
         out = torch.empty((bsz * seq, self.k_pad()), dtype = torch.int32, device = q_idx.device)
         pooled = pooled.contiguous()
+        lsa = self._lsa_arm(nb)
         for b in range(bsz):
             rows = out[b * seq : (b + 1) * seq]
-            self._select_rows(q_idx[b].contiguous(), pooled[b], past_len, nb, rows)
+            if lsa:
+                rows.copy_(self._lsa_select_rows(q_idx[b].contiguous(), pooled[b], past_len, nb))
+            else:
+                self._select_rows(q_idx[b].contiguous(), pooled[b], past_len, nb, rows)
             if b:
                 # flat row offset of this sequence's tokens (the nc gather is unpaged)
                 rows.copy_(torch.where(rows >= 0, rows + b * batch_stride, rows))
@@ -628,6 +690,90 @@ class QSAIndexer(Module):
             pooled_flat[pflat.flatten()[vm]] = pooled.reshape(-1, dk)[vm]
         return q
 
+    # Class-level, VALUE-keyed: the arrays are a pure function of (seqlens values, bsz, seq,
+    # compress_ratio) and every QSA layer with the same compress_ratio sees the same values
+    # for one token. The generator hands each layer a FRESH CPU tensor per step, so the old
+    # (data_ptr, version) key missed on every layer of every token: 24 pageable H2D copies
+    # per token, 7.1% of live decode samples (profiled under live serving).
+    _JOB_CACHE: dict = {}
+    _JOB_CACHE_CAP = 64
+
+    def _job_arrays(self, cache_seqlens_cpu, bsz, seq, dev):
+        """
+        Per-job i32 arrays for the MULTIROW selection kernels: q_pos0 and the pool entry
+        count T = (pos0 + seq) // cr (also the top-k scan bound and the causal clamp).
+        Shared across all QSA layers through _JOB_CACHE; the returned GPU tensors are
+        read-only to the kernels, so aliasing between layers is safe.
+        """
+        key = (tuple(cache_seqlens_cpu[:bsz].tolist()), bsz, seq, self.compress_ratio, str(dev))
+        pair = QSAIndexer._JOB_CACHE.get(key)
+        if pair is None:
+            with torch.inference_mode(False):     # cache entries are always normal tensors:
+                pos_host = torch.tensor(key[0], dtype = torch.int32)    # a build inside the
+                t_host = (pos_host + seq) // self.compress_ratio        # warmup pass must not
+                pair = (pos_host.to(device = dev), t_host.to(device = dev))  # poison serving
+            if len(QSAIndexer._JOB_CACHE) >= QSAIndexer._JOB_CACHE_CAP:
+                QSAIndexer._JOB_CACHE.pop(next(iter(QSAIndexer._JOB_CACHE)))
+            QSAIndexer._JOB_CACHE[key] = pair
+        return pair
+
+    def _select_rows_multi(self, q_rows, pool_flat, a_pos, a_T, out_rows, block_table, epp, dev, t_max, seq):
+        """
+        One launch chain for ALL rows: the few-query scorer with per-job T/pos0/bound and a
+        per-job block-table row (MULTIROW, SEQ rows per job), one row-wise top-k with per-job
+        scan bound, one per-row pool expand. Mirrors the dsv4 batched selection path.
+        The score row holds one entry per POOL visible to a job, so its stride must cover the
+        pool count T (which reaches pages * EPP, EPP = PAGE_SIZE / compress_ratio) -- deriving it
+        from the block table's PAGE count left the row EPP times too short, so the scorer wrote
+        off the row and dsa_topk scanned off the buffer (illegal memory access whenever a batch
+        ran past ~one page of context). Power-of-two quantized to keep the Triton specialization
+        count bounded: an exact t_max stride would recompile per token as context grows.
+        The grid is sized to t_max and programs past each job's T retire (per-job T array).
+        """
+        import triton
+        from .attention_fn.dsa_triton import _dsa_indexer_fewq_kernel, _dsa_pool_expand_kernel, dsa_debug_bounds
+        from .attention_fn.triton_paged import _fast_dispatch
+        from .attention_fn.smem import pick_config, shared_bytes, halving_ladder
+        from ..ext import exllamav3_ext as ext
+        from ..util.tensor import g_tensor_cache
+        R = q_rows.shape[0]
+        H_i, D_i = q_rows.shape[1], q_rows.shape[2]
+        cr = self.compress_ratio
+        k_sel = self.block_topk
+        kp = -(-k_sel // 32) * 32
+        s_stride = max(128, triton.next_power_of_2(max(t_max, 1)))
+        assert s_stride >= t_max
+        scores = g_tensor_cache.get_bucketed(dev, R * s_stride, torch.half, "qsa_multi_scores") \
+            .view(R, s_stride)
+        pool_idx = g_tensor_cache.get_bucketed(dev, R * kp, torch.int32, "qsa_sel_pool") \
+            .view(R, kp)
+        w = self._sel_weights(R, dev)
+
+        def i_args(bn):
+            args = (q_rows, w, pool_flat, scores, a_T, R, a_pos, a_T, block_table, block_table.stride(0))
+            consts = dict(
+                H_i = H_i, H_pad = max(triton.next_power_of_2(H_i), 16), D_i = D_i,
+                S_stride = s_stride, compress_rate = cr, scale = self.scale,
+                BLOCK_N = bn, SEQ = seq, MULTIROW = 1, EPP = epp,
+                DEBUG_BOUNDS = 1 if dsa_debug_bounds else 0,
+                DEBUG_PAGES = pool_flat.shape[0] // epp if dsa_debug_bounds else 0,
+            )
+            return args, consts
+        with torch.cuda.device(dev):
+            def probe(bn):
+                args, consts = i_args(bn)
+                return shared_bytes(_dsa_indexer_fewq_kernel, args, **consts, num_warps = 8, num_stages = 2)
+            bn = pick_config(dev, "qsa_indexer_fewq", (H_i, D_i, s_stride, cr, epp, seq), halving_ladder(128), probe)
+            args, consts = i_args(bn)
+            _fast_dispatch(_dsa_indexer_fewq_kernel, (R, triton.cdiv(max(t_max, 1), bn)),
+                           args, dict(consts, num_warps = 8, num_stages = 2))
+        ext.dsa_topk(scores, pool_idx, k_sel, a_T, seq)
+        with torch.cuda.device(dev):
+            _fast_dispatch(_dsa_pool_expand_kernel, (R, triton.cdiv(out_rows.shape[1], 256)),
+                (pool_idx, out_rows, a_pos),
+                dict(P = cr, SEL = self.block_topk, K_pad = out_rows.shape[1], KP_pool = kp,
+                     TAIL = 1, SEQ = seq, MULTIROW = 1, BLOCK = 256))
+
     def select_indices_paged(
         self,
         layer,
@@ -645,8 +791,34 @@ class QSAIndexer(Module):
         cr = self.compress_ratio
         epp = layer.pooled.shape[1]
         pool_flat = layer.pooled.view(-1, self.head_dim)
-        bt = block_table.int()
         out = torch.empty((bsz * seq, self.k_pad()), dtype = torch.int32, device = q_idx.device)
+        if self._lsa_arm((int(cache_seqlens_cpu[:bsz].max()) + seq) // cr):
+            # gather each sequence's visible pooled blocks through its block table, run the
+            # two-level prefilter, emit the same per-sequence token ids. A fused variant
+            # scoring buckets directly on the paged plane (no host gather) is follow-up.
+            bt = block_table if block_table.dtype == torch.int32 else block_table.int()
+            if not q_idx.is_contiguous():
+                q_idx = q_idx.contiguous()
+            for b in range(bsz):
+                pos0 = int(cache_seqlens_cpu[b])
+                T = (pos0 + seq) // cr
+                pages = bt[b, : (T + epp - 1) // epp].long()
+                rows_idx = (pages.unsqueeze(1) * epp + torch.arange(epp, device = bt.device)).flatten()[: T]
+                out[b * seq : (b + 1) * seq] = self._lsa_select_rows(
+                    q_idx[b], pool_flat[rows_idx], pos0, T)
+            return out
+        if bsz > 1:
+            t_max = (int(cache_seqlens_cpu[:bsz].max()) + seq) // cr
+            bt_job = self._bt_job_cached(block_table, bsz, seq)
+            a_pos, a_T = self._job_arrays(cache_seqlens_cpu, bsz, seq, q_idx.device)
+            if not q_idx.is_contiguous():
+                q_idx = q_idx.contiguous()
+            self._select_rows_multi(
+                q_idx.view(bsz * seq, *q_idx.shape[2:]), pool_flat,
+                a_pos, a_T, out, bt_job, epp, q_idx.device, t_max, seq,
+            )
+            return out
+        bt = block_table if block_table.dtype == torch.int32 else block_table.int()
         for b in range(bsz):
             pos0 = int(cache_seqlens_cpu[b])
             self._select_rows(
@@ -703,6 +875,35 @@ class QSAIndexer(Module):
                 torch.where(ok, tok, tok.new_full((), -1)).int()
         return out.view(bsz * seq, k_pad)
 
+    def _bt_rows_cached(self, block_table, bsz, seq):
+        return self._bt_tables(block_table, bsz, seq)[1]
+
+    def _bt_job_cached(self, block_table, bsz, seq):
+        """Per-JOB (bsz, npr) int32 block table for the MULTIROW selection kernels."""
+        return self._bt_tables(block_table, bsz, seq)[0]
+
+    def _bt_tables(self, block_table, bsz, seq):
+        """
+        Per-job and row-expanded int32 block tables, from ONE cast+copy per token.
+        Identical for every QSA layer within one token, so memoize: the key carries the
+        source's data_ptr, version and shape plus (bsz, seq); the cache holds a strong
+        reference to the source, so while an entry lives no other tensor can reuse that
+        data_ptr, and any in-place rewrite (which bumps _version through every view)
+        misses. Rebuilds only when the table actually changes: one copy launch per
+        token instead of one per layer.
+        """
+        key = (block_table.data_ptr(), _memo_ver(block_table), tuple(block_table.shape), bsz, seq)
+        cache = getattr(self, "_bt_rows_cache", None)
+        if cache is not None and cache[0] == key:
+            return cache[2]
+        bt_job = block_table.int().contiguous()
+        bt_rows = bt_job.unsqueeze(1).expand(bsz, seq, -1) \
+            .reshape(bsz * seq, -1).contiguous()
+        if key[1] is not None:      # inference tensor: no version to invalidate against
+            self._bt_rows_cache = (key, block_table, (bt_job, bt_rows))
+            return self._bt_rows_cache[2]
+        return (bt_job, bt_rows)
+
     def sparse_attend(
         self,
         layer,
@@ -724,9 +925,22 @@ class QSAIndexer(Module):
         from .attention_fn.qsa_triton import qsa_sparse_attend_rows, qsa_sparse_attend_union, qsa_union_eligible
         from .attention_fn.smem import NoFittingConfig
         from ..cache.quant import CacheLayer_quant
+        from ..cache.nvfp4 import CacheLayer_nvfp4
+        from ..cache.fp8 import CacheLayer_fp8
         bsz, seq = q.shape[:2]
         is_quant = isinstance(layer, CacheLayer_quant)
-        if not is_quant:
+        # nvfp4/fp8 layers are SIBLINGS of CacheLayer_quant, not subclasses. packed = every
+        # uint8-paged cache format: gates the fp16-only union fast path (tl.dot dtype crash) AND
+        # any get_qkv-based dispatch (CacheLayer_nvfp4.get_qkv returns None by design). Branch
+        # dispatch below must stay keyed on is_quant so packed layers reach their own elif arms.
+        packed = is_quant or isinstance(layer, (CacheLayer_nvfp4, CacheLayer_fp8))
+        # The union fast path below selects through _select_rows directly, bypassing
+        # select_indices_paged. When the LSA prefilter is armed it owns selection, so
+        # the fast path must be skipped to route the served sparse path through the
+        # seam that applies it (select_indices_paged). Flag OFF => _lsa_arm False =>
+        # the fast path behaves exactly as before (zero behavior change).
+        lsa_armed = self._lsa_arm((int(cache_seqlens_cpu[:bsz].max()) + seq) // self.compress_ratio)
+        if not packed and not lsa_armed:
             page_size = layer.k.shape[1]
             cr = self.compress_ratio
             if all(qsa_union_eligible(seq, int(cache_seqlens_cpu[b]), attn.num_q_heads,
@@ -757,20 +971,38 @@ class QSAIndexer(Module):
                 except NoFittingConfig:
                     pass
         indices = self.select_indices_paged(layer, q_idx, block_table, cache_seqlens_cpu)
-        bt_rows = block_table.int().unsqueeze(1).expand(bsz, seq, -1) \
-            .reshape(bsz * seq, -1).contiguous()
+        # Memoized: one int32 cast + row-expand copy per token, shared across all QSA layers
+        # (the inline recompute did this per layer = N x redundant copies per token).
+        bt_rows = self._bt_rows_cached(block_table, bsz, seq)
         if is_quant:
             # Packed pages, dequantized online by the gather kernel
             qk, sk, qv, sv, kb, vb = layer.get_qkv()
             k_arg, v_arg, qc, page_size = qk, qv, (sk, sv, kb, vb), qk.shape[1]
+            kv_format, k_scales, v_scales = "int", None, None
+        elif isinstance(layer, CacheLayer_nvfp4):
+            # Packed NVFP4 pages (E2M1 nibbles + per-16 E4M3 scales), dequantized online
+            k4, ks, v4, vs = layer.get_paged()
+            k_arg = k4.view(-1, attn.num_kv_heads, attn.head_dim // 2)
+            v_arg = v4.view(-1, attn.num_kv_heads, attn.head_dim // 2)
+            qc, page_size = None, k4.shape[1]
+            kv_format, k_scales, v_scales = "nvfp4", ks, vs
+        elif isinstance(layer, CacheLayer_fp8):
+            # Raw E4M3 pages, cast to fp16 online (no scales); K/V are unrotated
+            kf, vf = layer.get_paged()
+            k_arg = kf.view(-1, attn.num_kv_heads, attn.head_dim)
+            v_arg = vf.view(-1, attn.num_kv_heads, attn.head_dim)
+            qc, page_size = None, kf.shape[1]
+            kv_format, k_scales, v_scales = "fp8", None, None
         else:
             k_arg = layer.k.view(-1, attn.num_kv_heads, attn.head_dim)
             v_arg = layer.v.view(-1, attn.num_kv_heads, attn.head_dim)
             qc, page_size = None, layer.k.shape[1]
+            kv_format, k_scales, v_scales = "fp16", None, None
         o = qsa_sparse_attend_rows(
             q.reshape(bsz * seq, attn.num_q_heads, attn.head_dim).contiguous(),
             k_arg, v_arg, indices, attn.sm_scale,
             block_table = bt_rows, page_size = page_size,
             qc = qc, n_kv_heads = attn.num_kv_heads,
+            kv_format = kv_format, k_scales = k_scales, v_scales = v_scales,
         )
         return o.view(bsz, seq, attn.num_q_heads, attn.head_dim)

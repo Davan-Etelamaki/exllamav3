@@ -194,6 +194,8 @@ def measure_generate(args, model, cache, warmup = False):
                             params = {
                                 "attn_mode": "flash_attn",
                                 "cache": cache,
+                                "past_len": length + i * seqlen,
+                                "batch_shape": (1, max(length + 256, 256)),
                                 "recurrent_states": recurrent,
                                 "prev_ids": prev_ids(model, ids_offset + length + i, length + i * seqlen, bsz),
                             }
