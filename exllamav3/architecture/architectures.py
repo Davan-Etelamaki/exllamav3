@@ -31,6 +31,7 @@ from .hy_v3 import HyV3Model
 from .hy_v4_flash import HyV4FlashModel
 from .inkling2_loop import Inkling2LoopModel
 from .hyperclovax import HyperClovaxModel
+from .inkling2_loop import Inkling2LoopTextModel
 from .iquestcoder import IQuestCoderModel
 from .kimi_linear import KimiLinearModel
 from .bailing_hybrid import BailingHybridModel
@@ -59,6 +60,7 @@ from .qwen2_5_vl import Qwen2_5VLModel
 from .qwen3 import Qwen3Model
 from .qwen3_5 import Qwen3_5Model, Qwen3_5MoeModel, Qwen3_5VLModel, Qwen3_5VLMoeModel
 from .qwen4_exp import Qwen4ExpModel, Qwen4MoeVLModel, Qwen4MoeModel, Qwen4VLModel, Qwen4Model
+from .qwen4_exp_loop import Qwen4ExpLoopModel, Qwen4ExpLoopCGModel
 from .qwen3_moe import Qwen3MoeModel
 from .qwen3_next import Qwen3NextModel
 from .qwen3_vl import Qwen3VLModel
@@ -113,6 +115,7 @@ ARCHITECTURES = {
         HyV4FlashModel,
         Inkling2LoopModel,
         HyperClovaxModel,
+        Inkling2LoopTextModel,
         IQuestCoderModel,
         LagunaModel,
         Lfm2Model,
@@ -151,6 +154,8 @@ ARCHITECTURES = {
         Qwen4MoeModel,
         Qwen4MoeVLModel,
         Qwen4VLModel,
+        Qwen4ExpLoopModel,
+        Qwen4ExpLoopCGModel,
         SeedOssModel,
         SmolLM3Model,
         SolarOpenMoeModel,

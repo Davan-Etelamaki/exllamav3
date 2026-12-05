@@ -23,9 +23,28 @@ class MultiLinear:
         self.in_features = linears[0].in_features
         self.out_features = linears[0].out_features
         self.K = linears[0].inner.K
-        assert all(l.inner.K == self.K for l in linears)
         assert all(l.in_features == self.in_features for l in linears)
         assert all(l.out_features == self.out_features for l in linears)
+
+        # Mixed-bitrate expert bundles (SAGE-style packs grade each expert separately). A uniform
+        # bundle keeps Ks = None and the compile-time-K kernel instance; a mixed one carries the
+        # per-expert rates in half-bit units (2 * bits + half, see bits_k.cuh) so the runtime-K
+        # instance can resolve each expert's width inside the kernel
+        rates = [l.inner.K for l in linears]
+        self.mixed_K = len(set(rates)) > 1
+        if self.mixed_K:
+            k2 = [
+                2 * int(r) + (1 if float(r) - int(r) == 0.5 else 0)
+                for r in rates
+            ]
+            assert all(1 <= r * 2 <= 16 and (float(r) - int(r)) in (0.0, 0.5) for r in rates), \
+                f"MultiLinear: unsupported expert bitrates {sorted(set(rates))}"
+            if any((r * 2) % 2 for r in rates):
+                assert linears[0].inner.mul1, \
+                    "MultiLinear: half-integer expert bitrates require the mul1 codebook"
+            self.Ks = torch.tensor(k2, dtype = torch.int32, device = device)
+        else:
+            self.Ks = None
 
         self.ptrs_suh = torch.tensor([l.inner.suh.data_ptr() for l in linears], dtype = torch.long, device = device)
         self.ptrs_svh = torch.tensor([l.inner.svh.data_ptr() for l in linears], dtype = torch.long, device = device)
@@ -124,12 +143,65 @@ class SlicedMultiLinear:
     def c_ptrs(self, outputs: list[torch.Tensor]) -> torch.Tensor:
         """Per-slice output pointers: outputs[i] is linear i's contiguous (rows, out_features) output"""
         assert len(outputs) == self.num_src
+        # [GS] memoize on the pointer tuple: the caching allocator reuses the same blocks
+        # for same-size decode allocations, so the table rarely changes; rebuilding it was a
+        # pageable (sync) H2D per call, hot in live py-spy. Table is read-only downstream.
+        key = tuple(o.data_ptr() for o in outputs) + tuple(o.shape[-1] for o in outputs)
+        last = getattr(self, "_cptr_last", None)
+        if last is not None and last[0] == key:
+            return last[1]
         ptrs = []
         for t, n0 in zip(self.slice_targets, self.slice_offsets):
             o = outputs[t]
             assert o.is_contiguous() and o.shape[-1] == self.linears[t].out_features
             ptrs.append(o.data_ptr() + n0 * o.element_size())
-        return torch.tensor(ptrs, dtype = torch.long, device = self.device)
+        # Miss path: pinned staging ring + async copy replaces the pageable-sync H2D that
+        # a live py-spy profile showed holding 5.8% of decode samples -- the memo
+        # misses nearly every token because output blocks churn. The GPU table is a FRESH
+        # tensor per miss (callers like attn.prealloc_qkv_cptrs_1 hold tables across steps;
+        # a rotating GPU buffer would corrupt them). Pinned-slot reuse is gated on a
+        # recorded event so a slot is never rewritten while its copy is in flight.
+        if getattr(self, "_cptr_pin", None) is None:
+            self._cptr_pin = [torch.empty(self.num_slices, dtype = torch.long, pin_memory = True)
+                              for _ in range(32)]
+            self._cptr_evt = [None] * 32
+            # numpy views of the pinned slots: filling via np[:] = ptrs writes the pointer
+            # list straight into pinned memory, avoiding a per-miss torch.tensor host alloc.
+            self._cptr_np = [t.numpy() for t in self._cptr_pin]
+            self._cptr_slot = 0
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            # Capture arm: cudaEventQuery/cudaEventSynchronize are illegal inside stream capture
+            # (witness: first steady capture round died at evt.query() here with
+            # cudaErrorInvalidValue and the runner self-disabled process-wide). The event gate
+            # exists to hold a ring slot until its async H2D has landed — a REFRESH decision that
+            # belongs outside capture. Inside capture the graph bakes the CURRENT pointers, so
+            # write them to a dedicated pinned source (never ring reuse: an in-flight ring copy
+            # cannot be waited on here), leave the ring + events untouched, and keep the pinned
+            # tensor alive on the instance — the captured memcpy node reads this host address on
+            # every replay, and its contents stay the pointers baked at capture.
+            pins = getattr(self, "_cptr_capture_pins", None)
+            if pins is None:
+                pins = self._cptr_capture_pins = []
+            pin = torch.empty(self.num_slices, dtype = torch.long, pin_memory = True)
+            pin.copy_(torch.tensor(ptrs, dtype = torch.long))
+            pins.append(pin)
+            out = torch.empty(self.num_slices, dtype = torch.long, device = self.device)
+            out.copy_(pin, non_blocking = True)
+            self._cptr_last = (key, out)
+            return out
+        i = self._cptr_slot
+        self._cptr_slot = (i + 1) % 32
+        evt = self._cptr_evt[i]
+        if evt is not None and not evt.query():
+            evt.synchronize()
+        self._cptr_np[i][:] = ptrs
+        out = torch.empty(self.num_slices, dtype = torch.long, device = self.device)
+        out.copy_(self._cptr_pin[i], non_blocking = True)
+        evt = torch.cuda.Event()
+        evt.record()
+        self._cptr_evt[i] = evt
+        self._cptr_last = (key, out)
+        return out
 
     def q_cb(self):
         return self.mcg, self.mul1
