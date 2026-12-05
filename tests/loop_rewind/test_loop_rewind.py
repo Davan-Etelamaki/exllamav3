@@ -90,9 +90,13 @@ def test_dense_model_plan_is_degenerate():
     assert plan.verify_against_layer_map(list(range(24))) == []
 
 
-def test_plan_rejects_empty_instance_set():
-    with pytest.raises(AssertionError):
-        LR.LoopPassPlan([], max_batch_size=4)
+def test_empty_instance_set_is_degenerate_not_rejected():
+    # Dense (non-recurrent) models legitimately produce an empty instance set;
+    # loop_rewind.py treats that as a DEGENERATE plan (4364e407), consistent with
+    # test_dense_model_plan_is_degenerate. An earlier expectation of an
+    # AssertionError contradicted the module's own documented contract.
+    plan = LR.LoopPassPlan([], max_batch_size=4)
+    assert not plan.looped and plan.bank_of == {} and plan.visits == {}
 
 
 def test_plan_rejects_noncontiguous_instances():
