@@ -74,7 +74,7 @@ class RowTable:
         self._decode_warm_streak = 0
         self._executor = None
         self.prefetch_stats = {"hit": 0, "miss": 0, "retired": 0}
-        self.hinted = False         # the owner announces rows ahead of their lookup (advise())
+        self.hinted = False         # the user announces rows ahead of their lookup (advise())
 
     @staticmethod
     def find(stc, key: str, suffix: str) -> RowTable | None:

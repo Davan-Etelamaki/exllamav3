@@ -1,16 +1,108 @@
 from __future__ import annotations
 from typing_extensions import override
+import warnings
 import torch
 import torch.nn.functional as F
-from .. import Module, RMSNorm
+from .. import Linear, Module, RMSNorm
 from ...model.config import Config
 from ...util.device_copy import to_device
+from ...architecture import gs_witness_f as gs_wf
 from ...ext import exllamav3_ext as ext
 
 """
 Modules of the Inkling 2 block drafter (the "mtp" component, architecture/inkling2_loop_mtp.py). Reference:
 vLLM models/inkling2/nvidia/dspark.py.
 """
+
+# Named tolerance for the batch-vs-single identity-readout self-check: a misplaced
+# bias (magnitude ~0.1+) trips it, while fp32-of-half GEMM rounding (~1e-6 on the
+# CPU probe; fp16 one-hot reads are exact) does not.
+SELF_CHECK_ATOL = 0.01
+
+# Fail-closed unquantized-head contract. The upstream markov head stays UNQUANTIZED
+# (see the Inkling2MarkovHead class doc and its raw-weight preference on load). When
+# the loader silently tolerates EXL3-quantized component groups, a pack can ship a
+# quantized head and draft acceptance silently collapses. Default False = a quantized
+# head is refused loudly. A caller may flip this to True KNOWINGLY to assemble the
+# degraded path anyway (with a warning).
+ALLOW_QUANTIZED_MARKOV_HEAD = False
+
+# Component-group suffixes of an EXL3-quantized linear; used only to NAME the offending groups in
+# the gate error, never to assemble (assembly lives in assemble_exl3_weight below).
+QUANT_COMPONENT_SUFFIXES = (".trellis", ".suh", ".svh", ".mul1")
+
+
+def exl3_identity_readout(linear, in_features: int, device, chunk: int = 1024) -> torch.Tensor:
+    """
+    Recover a loaded Linear's weight columns as (in_features, out_features) fp32 by feeding
+    identity rows: a one-hot input makes the GEMM emit exactly one weight column per row (plus
+    the Linear's own bias, which the caller subtracts). Output buffers are zero-initialized
+    before the diagonal write, so nothing uninitialized reaches the readout.
+    """
+    rows = []
+    for i0 in range(0, in_features, chunk):
+        nrows = min(chunk, in_features - i0)
+        eye = torch.zeros((nrows, in_features), dtype = torch.half, device = device)
+        idx = torch.arange(nrows, device = device)
+        eye[idx, i0 + idx] = 1.0
+        rows.append(linear.forward(eye, {}).float())
+    return torch.cat(rows, dim = 0)
+
+
+def assemble_exl3_weight(config, base_key: str, in_features: int, out_features: int, device) -> torch.Tensor:
+    """
+    Pack-compat fallback for the markov head: some Inkling 2 Mini packs carry the
+    head's rnn_proj/hidden_out as exl3 component groups ({base_key}.trellis/.suh/.svh/.mul1, plus
+    {base_key}.bias) instead of the raw {base_key}.weight the upstream head loads. Assemble the raw
+    (out, in) fp32 matrix through Linear's own exl3 loader and an identity readout; the group bias is
+    subtracted because LinearEXL3.forward applies it. Wrong widths fail loudly at the head's shape
+    assert, not silently.
+    """
+    lin = Linear(
+        config = config,
+        key = base_key,
+        in_features = in_features,
+        out_features = out_features,
+        out_dtype = torch.float,
+        trim_padded_out = True,
+    )
+    lin.load(device)
+    try:
+        # Loud bias contract: the assembly subtracts the group bias because
+        # LinearEXL3.forward applies it. A silent numel-skip would hide the case where the
+        # kernel applies bias only on some paths/placements — the assembled matrix then
+        # carries a wrong-sign correction and the markov head proposes a constant
+        # attractor. Refuse silence.
+        bias = config.stc.get_tensor(base_key + ".bias", device, optional = True, allow_bf16 = True, no_defer = True)
+        if bias is None:
+            raise ValueError(f"[GS-MARKOV-H] {base_key}: {base_key}.bias absent from a component-group pack — "
+                             "refusing silent no-bias assembly (layout changed)")
+        bias = bias.view(-1).float()
+        if bias.numel() != out_features:
+            raise ValueError(f"[GS-MARKOV-H] {base_key}: bias numel {bias.numel()} != out width "
+                             f"{out_features} — unrecognized bias placement, refusing silent skip")
+        w_in_out = exl3_identity_readout(lin, in_features, device)
+        # load-time bias-placement self-check: same one-hot probe rows fed once as a
+        # batched GEMM and once row-by-row (b=1). If the kernel applies bias on one path but not the
+        # other, the readout is path-dependent and the assembled weight is garbage; raise, don't serve.
+        sc_rows = min(in_features, 64)
+        probe = torch.zeros((sc_rows, in_features), dtype = torch.half, device = device)
+        pidx = torch.arange(sc_rows, device = device)
+        probe[pidx, pidx] = 1.0
+        batched = lin.forward(probe, {}).float()
+        max_dev = 0.0
+        for i in range(sc_rows):
+            single = lin.forward(probe[i:i + 1, :], {}).float()
+            max_dev = max(max_dev, (batched[i:i + 1, :] - single).abs().max().item())
+        if max_dev > SELF_CHECK_ATOL:
+            raise ValueError(f"[GS-MARKOV-H] {base_key}: batch-vs-single identity readout diverges "
+                             f"max_dev={max_dev:.6f} > SELF_CHECK_ATOL={SELF_CHECK_ATOL} — bias applied "
+                             "inconsistently across kernel paths, refusing to assemble")
+        print(f"[GS-MARKOV-H] SELFCHECK {base_key} rows={sc_rows} max_dev={max_dev:.6f} atol={SELF_CHECK_ATOL} OK", flush = True)
+        w_in_out = w_in_out - bias.unsqueeze(0)
+        return w_in_out.t().contiguous()
+    finally:
+        lin.unload()
 
 
 class Inkling2DraftInput(Module):
@@ -74,6 +166,12 @@ class Inkling2DraftInput(Module):
         self.fuse = stc.get_tensor(self.key_fuse, device, allow_bf16 = True, no_defer = True)
         assert self.fuse.shape[0] == len(self.norms), "Inkling2 drafter: one row of tap weights per consumer"
         self.alpha = torch.softmax(self.fuse.float(), dim = -1)
+        # C-load: the full alpha matrix (num_consumers rows x num_taps cols).
+        # A uniform row, or rows that look permuted relative to the checkpoint's fuse, =>
+        # fuse row misbind (consumer i reads row j).
+        _a = self.alpha.detach().float().tolist()
+        _rows = " ".join("r%d:[%s]" % (i, ",".join("%.4g" % v for v in row)) for i, row in enumerate(_a))
+        print("[GS-WITNESS-F] CL rows=%dx%d %s" % (len(_a), len(_a[0]), _rows), flush=True)
 
 
     @override
@@ -106,7 +204,19 @@ class Inkling2DraftInput(Module):
         """
         taps = to_device(taps, self.device)
         mixed = (taps.float() * self.alpha[consumer].view(-1, 1)).sum(dim = -2)
-        return self.norms[consumer].forward(mixed, {}, out_dtype = torch.half)
+        out = self.norms[consumer].forward(mixed, {}, out_dtype = torch.half)
+        # C-mix: this consumer's alpha row, mixed RMS, per-tap RMS and norm
+        # output RMS. mixed >> every tap_rms x 10 => wrong norm module on the output;
+        # uniform alpha (see CL) => fuse row misbind.
+        if gs_wf.fire("CM"):
+            _tr = ["%.4g" % gs_wf.rms(_c) for _c in taps.detach().float().unbind(dim = -2)]
+            gs_wf.line("CM", "consumer=%d alpha=[%s] mixed_rms=%.4g tap_rms=[%s] out_rms=%.4g" % (
+                consumer,
+                ",".join("%.4g" % v for v in self.alpha[consumer].tolist()),
+                gs_wf.rms(mixed),
+                ",".join(_tr),
+                gs_wf.rms(out)))
+        return out
 
 
     @override
@@ -178,16 +288,44 @@ class Inkling2MarkovHead(Module):
         def get(name: str):
             return stc.get_tensor(f"{self.key}.{name}", device, float2half = True, allow_bf16 = True, no_defer = True)
 
+        def get_weight(name: str, out_features: int, in_features: int):
+            # Unquantized-head contract: prefer the raw {key}.{name}.weight of the
+            # upstream head layout, byte-unchanged when present. A pack that ships these
+            # two matrices as EXL3 component groups instead loads the head LOSSILY, and a
+            # silent tolerance for that masks collapsed draft acceptance. Refuse by
+            # default; assemble only through the named escape hatch.
+            weight_key = f"{self.key}.{name}.weight"
+            if stc.has_tensor(weight_key):
+                return get(f"{name}.weight").float()
+            base_key = f"{self.key}.{name}"
+            groups = tuple(base_key[len(self.key) + 1:] + suffix for suffix in QUANT_COMPONENT_SUFFIXES
+                           if stc.has_tensor(base_key + suffix))
+            group_desc = ", ".join(groups) if groups else "no recognized component groups"
+            if not ALLOW_QUANTIZED_MARKOV_HEAD:
+                raise ValueError(
+                    f"[GS-HEAD-GATE] {weight_key}: raw .weight absent while quantized component groups are "
+                    f"present ({group_desc}). The Inkling 2 markov head contract is UNQUANTIZED (see the "
+                    "Inkling2MarkovHead class doc): assembling an EXL3-quantized rnn_proj/hidden_out is "
+                    "lossy and silently collapses draft acceptance (2026-11-23 pack, 8 days masked). "
+                    "Rebuild the pack with raw unquantized markov_head tensors, or set "
+                    "inkling2_mtp.ALLOW_QUANTIZED_MARKOV_HEAD = True to accept this degraded path knowingly."
+                )
+            warnings.warn(
+                f"[GS-HEAD-GATE] {weight_key}: ALLOW_QUANTIZED_MARKOV_HEAD = True — assembling a QUANTIZED "
+                f"markov head from component groups ({group_desc}); degraded draft acceptance expected "
+                "until the pack carries raw unquantized head tensors.", stacklevel = 2)
+            return assemble_exl3_weight(self.config, base_key, in_features, out_features, device)
+
         r, d = self.rank, self.hidden_size
         # Half precision like the rest of the head (the step kernel reads its rows as such)
         self.w1 = get("markov_w1.weight").half()
-        rnn = get("rnn_proj.weight").float()
+        rnn = get_weight("rnn_proj", 3 * r, 2 * r + 2 * d)
         assert rnn.shape == (3 * r, 2 * r + 2 * d), "Inkling2 drafter: unexpected rnn_proj shape"
         # Columns [state, previous token] change with every step, [hidden, taps] are known for the whole block
         self.w_step = rnn[:, : 2 * r].contiguous()
         self.w_block = rnn[:, 2 * r :].contiguous()
         self.b_rnn = get("rnn_proj.bias").float()
-        self.w_out = get("hidden_out.weight").float()
+        self.w_out = get_weight("hidden_out", d, r)
         self.b_out = get("hidden_out.bias").float()
         self._numel = self.w1.numel() + rnn.numel() + self.b_rnn.numel() + self.w_out.numel() + self.b_out.numel()
 
@@ -268,7 +406,8 @@ class Inkling2MarkovHead(Module):
         ids[0] = anchor
         state = torch.zeros((bsz, self.rank), dtype = torch.float, device = dev)
         scratch = torch.empty((bsz, 3 * self.rank), dtype = torch.float, device = dev)
-        # The sparse head's input width: zero past this head's
+        # When the sparse head is wider than hidden, the walk writes only the first
+        # hidden-size columns, so the rest must be zeroed rather than left uninitialized
         make = torch.zeros if sparse_head.k > self.hidden_size else torch.empty
         out = make((steps, bsz, sparse_head.k), dtype = torch.half, device = dev)
         conf = torch.empty((steps, bsz), dtype = torch.float, device = dev)

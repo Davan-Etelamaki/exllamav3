@@ -14,6 +14,7 @@ from ..util.device_copy import to_device
 import weakref
 
 from ..util.tensor import get_for_device
+from . import gs_witness_f as gs_wf
 
 # TODO: Support DFlash models trained in Speculators (includes lm_head for speculator with limited vocabulary?)
 
@@ -116,6 +117,28 @@ class DFlashConfig(Config):
         return self.sliding_window - 1, 0 if causal else self.sliding_window - 1
 
 
+def check_tap_count(model: Model, target_hidden: list):
+    # Count fence at the tap-consume boundary: a pair-set drafter contract (generic
+    # export_state_layers holding (layer_idx, occurrence) pairs, or the legacy
+    # export_state_layer_instances) must receive exactly as many taps as it declared, plus
+    # the final-norm tap when it declared export_state_norm_keys. A shorter list
+    # broadcasts silently into the per-tap fuse — constant-context drafts, ~100% reject.
+    # Fail fast, naming both sides. Plain-int contracts (other drafters) and drafters
+    # without draft_verifier_params are untouched.
+    dvp = getattr(model, "draft_verifier_params", None) or {}
+    decl = dvp.get("export_state_layers") or dvp.get("export_state_layer_instances")
+    if decl and all(isinstance(e, tuple) for e in decl):
+        norm_on = bool(dvp.get("export_state_norm_keys"))
+        expected = len(decl) + (1 if norm_on else 0)
+        if len(target_hidden) != expected:
+            raise RuntimeError(
+                f"[GS-TAPGUARD] {type(model).__name__}: verifier stacked {len(target_hidden)} "
+                f"target taps but the drafter declared {expected} "
+                f"(pairs {sorted(decl)}, final-norm tap {'on' if norm_on else 'off'}). "
+                f"Exported shapes: {[tuple(t.shape) for t in target_hidden]}. "
+                f"The verifier-side tap gate did not honor this drafter's contract.")
+
+
 def dflash_update_kv_from_target(
     model: Model,
     target_hidden: list,
@@ -162,7 +185,18 @@ def dflash_update_kv_from_target(
         target_hidden = model.input_layer.proj.forward(target_hidden, {}, out_dtype = torch.half)
         target_hidden = model.input_layer.norm.forward(target_hidden, {}, out_dtype = torch.half)
     else:
+        # Loud count fence at the tap-consume boundary, see check_tap_count
+        check_tap_count(model, target_hidden)
         target_hidden = torch.stack(target_hidden, dim = 2)
+        # A: per-column stats of the stacked target taps. col3 ~= unit RMS =>
+        # the norm tap is live; an anomalous col0-2 gradient => slot mispairing.
+        if gs_wf.fire("A"):
+            _th = target_hidden.detach()
+            _cols = []
+            for _c in range(min(4, _th.shape[2])):
+                _col = _th[:, :, _c].float()
+                _cols.append("c%d mx=%.4g var=%.4g" % (_c, float(_col.abs().mean()), float(_col.var(unbiased = False))))
+            gs_wf.line("A", "stack=%s taps=%d %s" % (tuple(_th.shape), _th.shape[2], " ".join(_cols)))
 
     bsz, target_seqlen = target_hidden.shape[:2]
     params["target_hidden_cc"] = target_hidden
@@ -177,6 +211,11 @@ def dflash_update_kv_from_target(
             ring_plan = swa_layer.plan_state_rows(rsg, params["cache_seqlens"].tolist(), lengths, target_seqlen)
 
     # Update KV layers
+    # D: per-layer ctx k/v RMS as written to the cache. All-zero => the context
+    # ring is unpopulated (starvation); healthy is O(1). Scalars gathered on-device and read
+    # back in one sync on the throttled rounds only.
+    emit_d = gs_wf.fire("D")
+    d_stats = []
     for idx, layer in enumerate(model.attn_modules):
         block_table = get_for_device(params, "block_table", layer.device)
         cache_seqlens = get_for_device(params, "cache_seqlens", layer.device)
@@ -190,6 +229,11 @@ def dflash_update_kv_from_target(
         v = (getattr(layer, "v_proj_ctx", None) or layer.v_proj).forward(target_hidden, params)
         k = k.view(bsz, target_seqlen, layer.num_kv_heads, layer.head_dim)
         v = v.view(bsz, target_seqlen, layer.num_kv_heads, layer.head_dim)
+        if emit_d:
+            d_stats.append(torch.stack([
+                k.detach().float().pow(2).mean().sqrt(),
+                v.detach().float().pow(2).mean().sqrt(),
+            ]))
 
         # Apply rope and norm to k
         k, _ = layer.rope.apply(
@@ -213,6 +257,10 @@ def dflash_update_kv_from_target(
         # Write k, v rows to the paged cache; quantized caches quantize them in place rather
         # than dequantizing/requantizing full layers
         cache.update_layer_direct(layer.layer_idx, cache_seqlens, block_table, k, v, target_seqlen, 0)
+
+    if emit_d and d_stats:
+        _s = torch.stack(d_stats).flatten().tolist()  # one sync on the throttled rounds only
+        gs_wf.line("D", "kv_rms_per_layer(k/v) " + " ".join("L%d:%.4g/%.4g" % (i, _s[2 * i], _s[2 * i + 1]) for i in range(len(d_stats))))
 
     if ring_plan is not None:
         SlidingAttention.commit_state_rows(rsg, ring_plan)

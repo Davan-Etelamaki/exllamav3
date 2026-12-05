@@ -17,6 +17,7 @@ from ..util.file import read_dict
 from ..util.rope import RopeSettings, RopeStyle
 from ..util.tensor import get_for_device
 from .dflash import dflash_update_kv_from_target
+from . import gs_witness_f as gs_wf
 
 # Inkling 2 draft head (mtp.safetensors): a block drafter of the DFlash family with a recurrent output head.
 # Reference: vLLM models/inkling2/nvidia/dspark.py and models/inkling2/speculator.py.
@@ -31,6 +32,49 @@ from .dflash import dflash_update_kv_from_target
 # - Local layers see the window before the block and the block, the others the whole context
 # - The block's output goes through a recurrent head, position by position (Inkling2MarkovHead), and the
 #   target's output head
+
+
+# Derived target taps for looped packs. mtp_config.target_layer_ids are ABSOLUTE
+# indices into the loop layer map, whose length is num_hidden_layers + (N-1)*(core_end-core_start)
+# (for a head 0..5, core 6..17 repeated N times, tail 18..23 pack: 12N+12). The
+# pack-default taps [5,23,41,48] therefore only fit N=3; any other effective pass count
+# would fail the assert below before model load. Derived taps per N, validated by running:
+#   N=1 [5,17,23,24]   N=2 [5,23,29,36]   N=3 [5,23,41,48] (native)   N=4 [5,23,41,60]
+# Structural reading of the table (tap v = the export of execution v-1, last tap = final output):
+#   t1 = 5: head tap (export of layer 4), outside the loop — stable at every N
+#   t2: N>=2 anchors at (pass 2, core layer 10): 6 + 12 + 4 + 1 = 23 — a FIXED pass-2 anchor, it does not
+#       track the last pass; N==1 has no pass 2, so (pass 1, core layer 16): 17 is used
+#   t3: N>=3 anchors at (pass 3, core layer 16): 6 + 24 + 10 + 1 = 41 — fixed pass-3 anchor, stable
+#       at N=4 (does not move with the extra pass); N==2 uses (pass 2, core layer 16): 29;
+#       N==1 uses the tail layer 22 export: 23
+#   t4: the final output — structurally required to equal len(visits) (the assert), so it moves +12/pass
+# Validated for N=1..4. For N>=5 the pass-2/pass-3 anchors stay (they exist for every N>=3)
+# and only the final tap tracks the map length: extrapolation beyond the four validated points —
+# heuristic, load-safe by construction, draft quality beyond N=4 unmeasured.
+
+def _tapfix_for_pass_count(config, ids: list[int], visits: list[int]) -> list[int]:
+    """Derive drafter taps for the effective loop pass count when the stored taps belong to another N.
+
+    A native-N load (stored taps already index this exact map) keeps them byte-identical: the
+    default behaviour is unchanged. Only a mismatch (ids[-1] != len(visits), which the assert below would
+    fail) triggers derivation; the result still passes through the full assert + export_layers build.
+    """
+    n = getattr(config, "loop_passes", None)
+    core_start = getattr(config, "loop_start", 0)
+    core_end = getattr(config, "loop_end", 0)
+    if not isinstance(n, int) or n < 1 or ids[-1] == len(visits):
+        return ids
+    if core_start != 6 or core_end - core_start != 12 or len(visits) != 12 * n + 12:
+        return ids  # geometry other than the validated pack layout: leave the assert to judge
+    if n == 1:
+        derived = [5, 17, 23, len(visits)]
+    elif n == 2:
+        derived = [5, 23, 29, len(visits)]
+    else:
+        derived = [5, 23, 41, len(visits)]
+    print("[GS-LOOP-TAPFIX] derived target_layer_ids %s for N=%d (stored %s, len_visits=%d)"
+          % (derived, n, ids, len(visits)), flush=True)
+    return derived
 
 
 def read_inkling2_mtp_config(config: Config, visits: list[int], key_prefix: str = ""):
@@ -68,9 +112,10 @@ def read_inkling2_mtp_config(config: Config, visits: list[int], key_prefix: str 
     # Taps. The reference counts layer executions: tap v is the running state before execution v, and the
     # number of executions stands for the output of the final norm, which has to be the last tap. Here a
     # layer exports the state it hands on, so tap v is the export of execution v - 1
-    ids = m.target_layer_ids
+    ids = _tapfix_for_pass_count(config, m.target_layer_ids, visits)
     assert ids == sorted(set(ids)) and len(ids) >= 2 and ids[-1] == len(visits) and ids[0] >= 1, \
         "Inkling2 drafter: target_layer_ids must be ascending layer executions, the last one the final output"
+    m.target_layer_ids = ids
     m.export_layers = []
     for v in ids[:-1]:
         assert visits[:v].count(visits[v]) == 0 or visits[v - 1] == visits[v] - 1, \
@@ -288,7 +333,14 @@ class Inkling2DraftModel(Model):
             pages.append(int(block_table[i, (pos + length - 1) // PAGE_SIZE]))
         if rows:
             taps = taps[rows, last]
-            self.committed[pages] = to_device(self.input_layer.context(taps, -1), self.committed.device)
+            written = to_device(self.input_layer.context(taps, -1), self.committed.device)
+            self.committed[pages] = written
+            # B-write: (row,last,page) + ‖tap‖ at the committed-page write.
+            # Compare with B-read: page_write ≡ page_read expected; |taps| == 0 => the written
+            # context itself is zero (fuse/norm semantics), not the cache.
+            if gs_wf.fire("BW"):
+                gs_wf.line("BW", "rows=%s last=%s pages=%s |taps|=%.4g" % (
+                    rows, last, pages, float(written.detach().float().pow(2).sum(dim=-1).sqrt().mean())))
 
 
     def sample_from_state(
@@ -318,6 +370,12 @@ class Inkling2DraftModel(Model):
             pages = [int(block_table[i, max(pos - 1, 0) // PAGE_SIZE]) for i, pos in enumerate(seqlens[:bsz])]
             # (one row: a view, where a list would be uploaded as an index)
             taps = self.committed[pages[0]].unsqueeze(0) if bsz == 1 else self.committed[pages]
+            # B-read: read pages + ‖tap‖. page differs from B-write's pages =>
+            # slot/page mispairing; |taps| == 0 on the FIRST draft => never-written (dirty)
+            # committed cache; |taps| nonzero on first draft => stale carry-over.
+            if gs_wf.fire("BR"):
+                gs_wf.line("BR", "pages=%s |taps|=%.4g" % (
+                    pages, float(taps.detach().float().pow(2).sum(dim=-1).sqrt().mean())))
 
         terms = head.block_terms(hidden, taps)
         export_conf = params.get("export_draft_conf", False)
