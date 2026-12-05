@@ -44,3 +44,15 @@ fp_quantize_tiles_kernel quantize_tiles_kernel_k8_cb2_row(bool optimized = false
 fp_quantize_tiles_kernel quantize_tiles_frac_kernel_a1_maaaa();
 fp_quantize_tiles_kernel quantize_tiles_frac_kernel_a2_maaaa();
 fp_quantize_tiles_kernel quantize_tiles_frac_kernel_a3_maaaa();
+
+// Fast instances (EXL3_FAST_QUANT=1, default off): tighter bit-packed history + parallel backward
+// decode for the dense K = 2..4 tile path. See ../quantize_tiles_fast.cuh.
+fp_quantize_tiles_kernel quantize_tiles_fast_kernel_k2_cb0();
+fp_quantize_tiles_kernel quantize_tiles_fast_kernel_k2_cb1();
+fp_quantize_tiles_kernel quantize_tiles_fast_kernel_k2_cb2();
+fp_quantize_tiles_kernel quantize_tiles_fast_kernel_k3_cb0();
+fp_quantize_tiles_kernel quantize_tiles_fast_kernel_k3_cb1();
+fp_quantize_tiles_kernel quantize_tiles_fast_kernel_k3_cb2();
+fp_quantize_tiles_kernel quantize_tiles_fast_kernel_k4_cb0();
+fp_quantize_tiles_kernel quantize_tiles_fast_kernel_k4_cb1();
+fp_quantize_tiles_kernel quantize_tiles_fast_kernel_k4_cb2();
