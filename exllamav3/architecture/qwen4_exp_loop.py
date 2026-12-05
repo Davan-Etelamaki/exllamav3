@@ -14,6 +14,10 @@ from ..modules.module import Module
 # tests/loop_parity + tests/loop_fin against the vendored oracle
 # (tests/loop_parity/_vendor/strata_layers.py). Reference arch strings are
 # accepted verbatim: official HF configs load with config.json untouched.
+# Looped-Qwen4-35B-A3B carries the same loop mechanics over the qwen4_moe member
+# family (LoopedQwen4MoeForCausalLM / …ForConditionalGeneration): the classes
+# below reuse this seam with the qwen4_moe base config/model (qwen4_exp.py
+# subclasses the Qwen4Exp pair), so no seam logic is duplicated.
 #
 # Forward: prelude layers run once -> anchor; core [cs,ce) runs T passes; each
 # pass p>=1 folds x through the workspace-entry carrier and per-pass mixers of
@@ -35,27 +39,45 @@ KEY_M0 = "loop_m0"                   # pass-0 core output (LoopCD ref "first")
 
 class Qwen4ExpLoopConfig(Config):
     arch_string = "LoopedQwen4ExpForCausalLM"
+    #: arch strings this seam accepts from config.json, verbatim (loader dispatch
+    #: resolves the class by the SAME string via architecture/architectures.py)
+    arch_whitelist = ("LoopedQwen4ExpForCausalLM",
+                      "LoopedQwen4ExpForConditionalGeneration")
+
+    @classmethod
+    def _base_config_class(cls):
+        """Stock member config the seam parses through (dims, PLE ids, vision
+        probe). Overridden by the qwen4_moe members below; the Exp default is
+        byte-for-byte the pre-35B behaviour."""
+        from .qwen4_exp import Qwen4ExpConfig
+        return Qwen4ExpConfig
+
+    @classmethod
+    def base_model_class(cls):
+        """Stock (non-looped) model class the seam splices onto — the engine's
+        own config→text_model mapping, so members never redeclare it."""
+        return cls._base_config_class().text_model()
 
     def __init__(self, directory: str, **kwargs):
-        from .qwen4_exp import Qwen4ExpConfig
-        # Base parse via the stock qwen4_exp config (dims, PLE ids, vision probe).
-        # The stock config hard-asserts its own arch_string; looped checkpoints
-        # carry LoopedQwen* strings, so widen the base check JUST for this
-        # construction, then enforce OUR whitelist below.
         import json, os
+        base = self._base_config_class()
+        # Base parse via the stock member config. The stock config hard-asserts
+        # its own arch_string; looped checkpoints carry LoopedQwen* strings, so
+        # widen the base check just for this construction, then enforce our
+        # whitelist below.
         with open(os.path.join(directory, "config.json"), "r", encoding="utf8") as fh:
             raw_arch = (json.load(fh).get("architectures") or ["<missing>"])[0]
-        _orig = Qwen4ExpConfig.arch_string
-        Qwen4ExpConfig.arch_string = raw_arch
+        _orig = base.arch_string
+        base.arch_string = raw_arch
         try:
-            parent = Qwen4ExpConfig(directory, **kwargs)
+            parent = base(directory, **kwargs)
         finally:
-            Qwen4ExpConfig.arch_string = _orig
+            base.arch_string = _orig
         self.__dict__.update(parent.__dict__)
-        self.architecture = parent.architecture  # verified against OUR arch_string below
-        assert parent.architecture in ("LoopedQwen4ExpForCausalLM",
-                                       "LoopedQwen4ExpForConditionalGeneration"), \
-            f"Unexpected architecture {parent.architecture} (LoopedQwen arch string required)"
+        self.architecture = parent.architecture  # verified against OUR whitelist below
+        assert parent.architecture in self.arch_whitelist, \
+            f"Unexpected architecture {parent.architecture} " \
+            f"({self.arch_string} requires a whitelisted LoopedQwen arch string)"
         self.arch_string = parent.architecture
         lc = self.read_cfg(dict, ["loop_config", "text_config->loop_config"], {}) or {}
         self.loop_cfg = dict(lc)
@@ -86,9 +108,11 @@ class Qwen4ExpLoopConfig(Config):
                              f"trained T={self.loop_passes_train})")
         self.loop_enabled = (bool(self.looped_qwen) and self.loop_passes > 1
                              and 0 <= self.loop_core_start < self.loop_core_end <= self.num_hidden_layers)
-        # Mirror onto config at boot: the serving-stack /admin/loop_count probe
-        # (and the mid-loop guards below) read config.loop_enabled, and
-        # set_loop_passes only writes the config copy.
+        # Mirror onto config at boot: the serving-stack /admin/loop_count probe (and the
+        # mid-loop guards below) read config.loop_enabled on the SAME config instance the
+        # model carries (Model.__init__ stores self.config = this object), and
+        # set_loop_passes only writes the config copy — so mirroring loop_enabled here
+        # on self completes the boot contract.
         self.config.loop_enabled = self.loop_enabled
         # Reference hard constraint: every PLE layer lives in the prelude (a PLE
         # inside the loop would re-hash n-grams per pass). ple_layer_ids are 1-based.
@@ -110,11 +134,13 @@ class Qwen4ExpLoopModel(Model):
     config_class = None  # bound per variant below
 
     def __init__(self, config, **kwargs):
-        from .qwen4_exp import Qwen4ExpModel
-        # Build through the STOCK qwen4_exp model (module graph + key wiring),
+        # Build through the STOCK member model (module graph + key wiring),
         # then splice the loop seam. Toggle-off leaves the graph untouched.
-        tmp = Qwen4ExpModel.__new__(Qwen4ExpModel)
-        Qwen4ExpModel.__init__(tmp, config, **kwargs)
+        # Member selection follows the config class (qwen4_exp for the Exp
+        # seam, qwen4_moe for the 35B seam) via config.text_model()'s mapping.
+        base = type(config).base_model_class()
+        tmp = base.__new__(base)
+        base.__init__(tmp, config, **kwargs)
         self.__dict__.update(tmp.__dict__)
         self.loop_aux = []
         self.overlay_loaded = False
@@ -381,3 +407,40 @@ Qwen4ExpLoopModel.config_class = Qwen4ExpLoopConfig
 
 class Qwen4ExpLoopCGModel(Qwen4ExpLoopModel):
     config_class = Qwen4ExpLoopCGConfig
+
+
+# ---- Looped Qwen4-35B-A3B (qwen4_moe members) --------------------------------
+# Same seam, stock member bases: Qwen4MoeConfig is the FLAT (text_cfg=None)
+# qwen4_moe config, Qwen4MoeVLConfig the nested text_config one — the release's
+# two published arch strings map onto them exactly like Qwen4MoeForCausalLM /
+# Qwen4MoeForConditionalGeneration map onto the non-looped pair (qwen4_exp.py).
+# loop_config lives in the sidecar ckpt_best.json, NOT config.json:
+# the seam injects it from EXL3_LOOPED_QWEN_OVERLAY's sibling json when absent.
+
+class Qwen4MoeLoopConfig(Qwen4ExpLoopConfig):
+    arch_string = "LoopedQwen4MoeForCausalLM"
+    arch_whitelist = ("LoopedQwen4MoeForCausalLM",
+                      "LoopedQwen4MoeForConditionalGeneration")
+
+    @classmethod
+    def _base_config_class(cls):
+        from .qwen4_exp import Qwen4MoeConfig
+        return Qwen4MoeConfig
+
+
+class Qwen4MoeLoopCGConfig(Qwen4MoeLoopConfig):
+    """Multimodal-wrapper arch string, accepted verbatim like the Exp CG variant."""
+    arch_string = "LoopedQwen4MoeForConditionalGeneration"
+
+    @classmethod
+    def _base_config_class(cls):
+        from .qwen4_exp import Qwen4MoeVLConfig
+        return Qwen4MoeVLConfig
+
+
+class Qwen4MoeLoopModel(Qwen4ExpLoopModel):
+    config_class = Qwen4MoeLoopConfig
+
+
+class Qwen4MoeLoopCGModel(Qwen4ExpLoopModel):
+    config_class = Qwen4MoeLoopCGConfig
