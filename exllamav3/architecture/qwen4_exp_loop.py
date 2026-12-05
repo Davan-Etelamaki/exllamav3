@@ -8,33 +8,112 @@ from ..model.model import Model
 from ..model.loop_cd import outlier_guarded_loopcd_hidden
 from ..modules.module import Module
 
-# Looped / recurrent-depth Qwen3.8-Flash-Next. Engine carrier of the PROVEN
-# reference implementation:
-#   github.com/alesha-pro/Strata @ feat/looped-qwen4exp —
-#   vllm_looped_qwen38/modeling_looped_qwen4_exp.py:824-1000 (loop), :455-545
-#   (per-pass carriers), loop_guards.py:248 (LoopCD-Hidden). Vendored oracle for
-#   tests: tests/loop_parity/_vendor/strata_layers.py.
-# Reference arch strings are accepted VERBATIM: official HF configs
-# (huggingface.co/sliderforthewin & alesha-pro Looped-Qwen3.8-Flash-Next) load with
-# config.json untouched. The Looped-Qwen4-35B-A3B release carries the SAME loop
-# mechanics over the qwen4_moe member family (LoopedQwen4MoeForCausalLM /
-# …ForConditionalGeneration); its classes below reuse this seam with the qwen4_moe
-# base config/model (qwen4_exp.py: Qwen4MoeConfig/Qwen4MoeModel subclass the
-# Qwen4Exp pair), so no seam logic is duplicated.
+# Looped / recurrent-depth Qwen3.8-Flash-Next: the engine carrier of the Strata
+# reference implementation (github.com/alesha-pro/Strata, looped Qwen3.8 model).
+# Vendored conformance oracle: tests/loop_parity/_vendor/strata_layers.py.
+# Reference arch strings are accepted VERBATIM: official HF configs for
+# Looped-Qwen3.8-Flash-Next load with config.json untouched. The Looped-Qwen4-35B-A3B
+# release carries the SAME loop mechanics over the qwen4_moe member family
+# (LoopedQwen4MoeForCausalLM / …ForConditionalGeneration); its classes below reuse
+# this seam with the qwen4_moe base config/model (qwen4_exp.py's Qwen4MoeConfig/
+# Qwen4MoeModel subclass the Qwen4Exp pair), so no seam logic is duplicated.
 #
 # Conformance mechanics (judged by tests/loop_fin against the vendored oracle):
 #   prelude layers run once -> anchor; core [cs,ce) runs T passes over SHARED
-#   quant weights (reference clones layer shells per pass; we relayer one physical
-#   set through config.layer_map — output-equal improved-deviation, per-pass state
-#   isolation comes from the engine's (layer_idx, layer_instance) state banks,
-#   gated_delta_net.py:1353 / attn.py:1056); per pass p>=1: x = workspace_entry_p
-#   (anchor, m_prev); before each core layer: x = mixer_{p,i}(x, m_prev); pass
-#   outputs captured; after the final pass LoopCD-HIDDEN vs pass-0 output (ref
-#   "first") or pass-(T-2) output (ref "prev"), omega default 0.0 = identity
-#   (published RLVR recipe); coda runs once.
-#   Toggle OFF (EXL3_LOOPED_QWEN unset) -> effective T=1 -> EXACT Qwen4ExpModel
-#   graph and forward (mirrors the reference's own T<=1 passthrough to
-#   super().forward at modeling_looped_qwen4_exp.py:841-852).
+#   quant weights (the reference clones layer shells per pass; we relayer one physical
+#   set through config.layer_map — output-equal — with per-pass state isolation from
+#   the engine's (layer_idx, layer_instance) state banks); per pass p>=1:
+#   x = workspace_entry_p (anchor, m_prev); before each core layer:
+#   x = mixer_{p,i}(x, m_prev); pass outputs captured; after the final pass
+#   LoopCD-HIDDEN vs pass-0 output (ref "first") or pass-(T-2) output (ref "prev"),
+#   omega default 0.0 = identity (published RLVR recipe); coda runs once.
+#   With EXL3_LOOPED_QWEN unset, effective T=1 -> the EXACT Qwen4ExpModel graph and
+#   forward (the reference's own T<=1 passthrough).
+
+#: Stock member arch strings the derived-config route maps onto the looped
+#: variants (the 35B sidecar releases carry loop_config in ckpt_best.json, so
+#: their BASE config.json still names the stock arch).
+_PLAIN_TO_LOOPED = {
+    "Qwen4MoeForCausalLM": "LoopedQwen4MoeForCausalLM",
+    "Qwen4MoeForConditionalGeneration": "LoopedQwen4MoeForConditionalGeneration",
+}
+
+
+def _has_loop_config(cfg: dict) -> bool:
+    if "loop_config" in cfg:
+        return True
+    tc = cfg.get("text_config")
+    return isinstance(tc, dict) and "loop_config" in tc
+
+
+def sidecar_json(path: str) -> str:
+    """Producer metadata json paired with an overlay sidecar. A converted
+    directory prefers the legacy ckpt_final.json (X3) and falls back to
+    ckpt_best.json; a safetensors path uses the stem-mate sibling
+    (ckpt_best.safetensors -> ckpt_best.json), falling back to the legacy
+    ckpt_final.json when no stem-mate exists. Never invents a file: callers
+    check existence and fail closed."""
+    if os.path.isdir(path):
+        for name in ("ckpt_final.json", "ckpt_best.json"):
+            p = os.path.join(path, name)
+            if os.path.isfile(p):
+                return p
+        return os.path.join(path, "ckpt_final.json")
+    mate = os.path.join(os.path.dirname(path),
+                        os.path.splitext(os.path.basename(path))[0] + ".json")
+    if os.path.isfile(mate):
+        return mate
+    return os.path.join(os.path.dirname(path), "ckpt_final.json")
+
+
+def derive_looped_config(directory: str, config_dict: dict) -> dict | None:
+    """Derived-config route for the Looped-Qwen4-35B-A3B sidecar release
+    (called ONLY when EXL3_LOOPED_QWEN is armed; see Config.from_directory).
+    The release ships ckpt_best.safetensors + ckpt_best.json and NO looped
+    config.json: loop_config lives in the sidecar json. Returns a copy of the
+    base dict with loop_config injected (at the level read_cfg traverses:
+    top-level, or inside text_config for the nested CG release) and
+    architectures swapped to the looped variant, so loader dispatch lands on
+    Qwen4MoeLoop{Config,Model}. Returns None when nothing must change:
+    the dict already carries loop_config (the X3 contract, config.json is
+    self-describing, path byte-for-byte) or the arch is not a loopable Qwen4
+    member. Raises fail-closed for loop-family configs that cannot be armed.
+    Never mutates config_dict."""
+    if _has_loop_config(config_dict):
+        return None
+    arch = (config_dict.get("architectures") or ["<missing>"])[0]
+    if not arch.startswith("Qwen4"):
+        return None
+    looped = _PLAIN_TO_LOOPED.get(arch)
+    if looped is None:
+        raise ValueError(
+            f"LoopedQwen4: EXL3_LOOPED_QWEN armed but config.json arch {arch!r} "
+            f"has no loop_config and no derived mapping (known: "
+            f"{sorted(_PLAIN_TO_LOOPED)}); fail-closed")
+    ov = os.environ.get("EXL3_LOOPED_QWEN_OVERLAY", "")
+    if not ov:
+        raise ValueError(
+            "LoopedQwen4: derived config needs EXL3_LOOPED_QWEN_OVERLAY=<path> "
+            "(the ckpt_best.safetensors or converted dir carrying ckpt_best.json)")
+    cj = sidecar_json(ov)
+    if not os.path.isfile(cj):
+        raise FileNotFoundError(
+            f"LoopedQwen4: derived config found no sidecar json next to {ov} "
+            f"(looked for {cj})")
+    with open(cj, encoding="utf8") as f:
+        jlc = json.load(f).get("loop_config", {})
+    if not jlc:
+        raise ValueError(f"LoopedQwen4: sidecar {cj} carries no loop_config")
+    derived = dict(config_dict)
+    if isinstance(derived.get("text_config"), dict):
+        text = dict(derived["text_config"])
+        text["loop_config"] = dict(jlc)
+        derived["text_config"] = text
+    else:
+        derived["loop_config"] = dict(jlc)
+    derived["architectures"] = [looped]
+    return derived
+
 
 KEY_ANCHOR = "loop_anchor"
 KEY_PASS_PREV = "loop_pass_prev"     # output of the previous pass (reference m_prev)
@@ -52,8 +131,8 @@ class Qwen4ExpLoopConfig(Config):
     @classmethod
     def _base_config_class(cls):
         """Stock member config the seam parses through (dims, PLE ids, vision
-        probe). Overridden by the qwen4_moe members below; the Exp default is
-        byte-for-byte the pre-35B behaviour."""
+        probe). Overridden by the qwen4_moe members below; the Exp default keeps
+        the original Qwen4Exp behaviour unchanged."""
         from .qwen4_exp import Qwen4ExpConfig
         return Qwen4ExpConfig
 
@@ -63,7 +142,7 @@ class Qwen4ExpLoopConfig(Config):
         own config→text_model mapping, so members never redeclare it."""
         return cls._base_config_class().text_model()
 
-    def __init__(self, directory: str, **kwargs):
+    def __init__(self, directory: str, derived_config: dict | None = None, **kwargs):
         import json, os
         base = self._base_config_class()
         # Base parse via the stock member config. The stock config hard-asserts
@@ -79,11 +158,20 @@ class Qwen4ExpLoopConfig(Config):
         finally:
             base.arch_string = _orig
         self.__dict__.update(parent.__dict__)
-        self.architecture = parent.architecture  # verified against OUR whitelist below
-        assert parent.architecture in self.arch_whitelist, \
-            f"Unexpected architecture {parent.architecture} " \
+        if derived_config is not None:
+            # Derived-config route (Config.from_directory -> derive_looped_config):
+            # the file itself carries the STOCK arch and no loop_config; the base
+            # parse correctly consumed the file, and every read from here on sees
+            # the derived dict (loop_config injected + looped arch), which is a
+            # strict superset of the file dict.
+            self.config_dict = derived_config
+            self.architecture = (derived_config.get("architectures") or ["<missing>"])[0]
+        else:
+            self.architecture = parent.architecture  # verified against OUR whitelist below
+        assert self.architecture in self.arch_whitelist, \
+            f"Unexpected architecture {self.architecture} " \
             f"({self.arch_string} requires a whitelisted LoopedQwen arch string)"
-        self.arch_string = parent.architecture
+        self.arch_string = self.architecture
         lc = self.read_cfg(dict, ["loop_config", "text_config->loop_config"], {}) or {}
         self.loop_cfg = dict(lc)
         self.loop_core_start = int(lc.get("core_start", 0))
@@ -113,13 +201,12 @@ class Qwen4ExpLoopConfig(Config):
                              f"trained T={self.loop_passes_train})")
         self.loop_enabled = (bool(self.looped_qwen) and self.loop_passes > 1
                              and 0 <= self.loop_core_start < self.loop_core_end <= self.num_hidden_layers)
-        # The tabbyAPI /admin/loop_count probe (and the mid-loop guards below) read
-        # config.loop_enabled on the SAME instance the model carries (Model.__init__
-        # stores self.config = this object), and set_loop_passes only writes the
-        # config copy — so mirroring loop_enabled here on self completes the boot
-        # contract. (An earlier `self.config.loop_enabled = ...` inside this
-        # constructor crashed the parse: a Config has no `.config` while it is
-        # still constructing itself.)
+        # The runtime loop-count probe and the mid-loop guards read config.loop_enabled
+        # on the SAME instance the model carries (Model.__init__ stores self.config =
+        # this object), and set_loop_passes only writes the config copy — so mirroring
+        # loop_enabled here on self completes the contract. A Config has no `.config`
+        # attribute while it is still constructing itself, so assigning
+        # self.config.loop_enabled here would crash the parse.
         # Reference hard constraint: every PLE layer lives in the prelude (a PLE
         # inside the loop would re-hash n-grams per pass). ple_layer_ids are 1-based.
         ple0 = [pid - 1 for pid in self.ple_layer_ids]
@@ -222,7 +309,8 @@ class Qwen4ExpLoopModel(Model):
               f"inner={len(chain)} aux={len(self.loop_aux)}")
 
     def set_loop_passes(self, n: int):
-        """Runtime loop-depth mutation (tabbyAPI POST /admin/loop_count). Re-splices
+        """Runtime loop-depth mutation (serving front-ends change depth at runtime).
+        Re-splices
         the seam at the new T from the retained base modules (weights stay resident),
         clears the old per-pass adapters, re-mounts the overlay (carriers + LoRA folds
         for the new T), and bumps the epoch so stale loop state / graphs invalidate.
@@ -267,25 +355,29 @@ class Qwen4ExpLoopModel(Model):
         return r
 
     def overlay_files(self, path: str):
-        """Sidecar is ONE safetensors (real ckpt_final.safetensors) or a converted
-        directory holding shard .safetensors files + ckpt_final.json."""
+        """Sidecar is ONE safetensors (real ckpt_final.safetensors or
+        ckpt_best.safetensors) or a converted directory holding shard .safetensors
+        files + the producer json. The json is located by sidecar_json: stem-mate
+        sibling (ckpt_best.safetensors -> ckpt_best.json) or the legacy
+        ckpt_final.json; directories prefer ckpt_final.json then ckpt_best.json."""
         if os.path.isdir(path):
             shards = sorted(os.path.join(path, f) for f in os.listdir(path)
                             if f.endswith(".safetensors"))
-            cj = os.path.join(path, "ckpt_final.json")
+            cj = sidecar_json(path)
             assert shards and os.path.isfile(cj), \
                 f"overlay dir {path}: need shard *.safetensors + ckpt_final.json"
             return shards, cj
         assert os.path.isfile(path), \
             f"LoopedQwen4Exp overlay file missing: {path}"
-        return [path], os.path.join(os.path.dirname(path), "ckpt_final.json")
+        return [path], sidecar_json(path)
 
     def mount_loop_overlay(self, path: str | None = None):
         """Consume the FP32 overlay sidecar: per-pass LoRA folds onto Linear.lora_perpass
         + FP32 carrier staging. FAIL-CLOSED: loop-ON with no readable overlay raises.
         Inside a quantized pack directory the LoRA halves bind through loop_overlay.
         bind_target's lora-suffix rewrites onto the already-loaded quant Linears."""
-        from ..model.loop_overlay import load_loop_lora, stage_carriers, carrier_consumed_names
+        from ..model.loop_overlay import (load_loop_lora, stage_carriers,
+                                          carrier_consumed_names, OverlayLayout)
         from safetensors.torch import load_file
         c = self.config
         path = path or c.looped_qwen_overlay
@@ -300,18 +392,27 @@ class Qwen4ExpLoopModel(Model):
             for k, ours in (("core_start", c.loop_core_start), ("core_end", c.loop_core_end),
                             ("mode", c.loop_mode)):
                 if k in jlc and jlc[k] != ours:
-                    raise ValueError(f"LoopedQwen4Exp: ckpt_final.json {k}={jlc[k]!r} disagrees "
-                                     f"with config.json {ours!r}")
+                    raise ValueError(f"LoopedQwen4Exp: {os.path.basename(ckpt_json)} "
+                                     f"{k}={jlc[k]!r} disagrees with config.json {ours!r}")
         tensors = {}
         for fp in files:
             tensors.update(load_file(fp))
         cs, ce, T = c.loop_layer_spans()
+        # Producer-grammar dispatch: the ckpt_best release addresses tensors
+        # ABSOLUTELY (layers.<L>…, cross_pass_mixers.<L>…). The layout is derived
+        # from the already-cross-checked loop_config; the legacy relative dialect
+        # (X3) keeps layout=None and its byte-for-byte path.
+        abs_dialect = any(n.startswith("layers.") or n.startswith("cross_pass_mixers.")
+                          for n in tensors)
+        layout = (OverlayLayout.from_producer(c.loop_cfg, c.num_hidden_layers)
+                  if abs_dialect else None)
         entries, mixers = stage_carriers(
             tensors, hidden_size=c.hidden_size, hc_mult=c.hc_mult,
             entry_rank=c.entry_rank, mixer_rank=c.mixer_rank,
-            core_steps=ce - cs, T=T, storage_dtype=torch.float32)
+            core_steps=ce - cs, T=T, storage_dtype=torch.float32, layout=layout)
         adapter, census = load_loop_lora(
-            tensors, modules_dict=self.modules_dict, loop_config=c.loop_cfg, T=T)
+            tensors, modules_dict=self.modules_dict, loop_config=c.loop_cfg, T=T,
+            layout=layout)
         aux = [m for m in self.loop_aux if m.slot_kind in ("entry", "mixer")]
         k = 0
         dev = next(m for m in self.modules if m.key and m.key.endswith(f"layers.{cs}")).device
@@ -319,15 +420,22 @@ class Qwen4ExpLoopModel(Model):
             for p in range(1, T):
                 aux[k].attach(entries[p - 1], dev); k += 1
                 for i in range(ce - cs):
-                    aux[k].attach(mixers[p - 1][i], dev); k += 1
+                    if mixers[p - 1][i] is None:   # sparse declared-mixer layout
+                        aux[k].disable()
+                    else:
+                        aux[k].attach(mixers[p - 1][i], dev)
+                    k += 1
         else:
             # anchor_reset / residual_refine: no entry carrier; mixers still staged
             for p in range(1, T):
                 for i in range(ce - cs):
-                    aux[k + 1].attach(mixers[p - 1][i], dev)
+                    if mixers[p - 1][i] is None:
+                        aux[k + 1].disable()
+                    else:
+                        aux[k + 1].attach(mixers[p - 1][i], dev)
                 k += 1 + (ce - cs)
         self.overlay_loaded = True
-        consumed = carrier_consumed_names(ce - cs, T)
+        consumed = carrier_consumed_names(ce - cs, T, layout=layout)
         print(f"[LOOPFIN] overlay mounted: T={T} tensors={census.total} "
               f"accounted={census.accounted}/{census.total} carriers={len(consumed)} "
               f"adapters_bound=yes path={path}")
@@ -345,13 +453,14 @@ class Qwen4ExpLoopModel(Model):
 class LoopSeamModule(Module):
     """One engine Module per carrier/capture position. Pure function of (x, params)
     plus a staged carrier; no hidden device state. CPU-importable and CUDA-graph
-    friendly (params reads pair with the per-bank row bake, GDN_REWIRE boot item 4b)."""
+    friendly."""
 
     def __init__(self, name: str, slot_kind: str, key_slot: str | None = None,
                  mode: str = "gated_workspace", first: bool = False):
         super().__init__(config=None, key=name, qmap=None)
         self.slot_kind = slot_kind
         self.key_slot = key_slot
+        self.disabled = False
         self.mode = mode
         self.first = first
         self.carrier = None
@@ -361,6 +470,12 @@ class LoopSeamModule(Module):
 
     def attach(self, carrier, device):
         self.carrier = carrier.to(device) if device is not None else carrier
+
+    def disable(self):
+        """Sparse declared-mixer layout: this (pass, step) has NO producer mixer,
+        so the seam is identity. Explicit opt-out only — a mixer that WAS declared
+        but never attached (the X3/dense lane) still fail-closes in forward."""
+        self.disabled = True
 
     @override
     def optimizer_targets(self):
@@ -393,6 +508,8 @@ class LoopSeamModule(Module):
                 raise RuntimeError(f"{self.key}: workspace-entry carrier not mounted (fail-closed)")
             return self.carrier(anchor, x)
         if sk == "mixer":
+            if self.disabled:
+                return x
             if self.carrier is None:
                 raise RuntimeError(f"{self.key}: cross-pass mixer carrier not mounted (fail-closed)")
             return self.carrier(x, params[KEY_PASS_PREV])
@@ -419,8 +536,8 @@ class Qwen4ExpLoopCGModel(Qwen4ExpLoopModel):
 # Same seam, stock member bases: Qwen4MoeConfig is the FLAT (text_cfg=None)
 # qwen4_moe config, Qwen4MoeVLConfig the nested text_config one — the release's
 # two published arch strings map onto them exactly like Qwen4MoeForCausalLM /
-# Qwen4MoeForConditionalGeneration map onto the non-looped pair (qwen4_exp.py:
-# 92-133). loop_config lives in the sidecar ckpt_best.json, NOT config.json:
+# Qwen4MoeForConditionalGeneration map onto the non-looped pair (qwen4_exp.py).
+# loop_config lives in the sidecar ckpt_best.json, NOT config.json:
 # the seam injects it from EXL3_LOOPED_QWEN_OVERLAY's sibling json when absent.
 
 class Qwen4MoeLoopConfig(Qwen4ExpLoopConfig):

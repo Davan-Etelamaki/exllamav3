@@ -452,12 +452,29 @@ class Config(ABC):
         archs = config_dict["architectures"]
         assert len(archs) == 1, f"Multiple architectures defined in {config_filename}"
         arch = archs[0]
+        # Derived looped-config route (Looped-Qwen4-35B-A3B sidecar release):
+        # loop_config lives in the sidecar ckpt_best.json, NOT in the base
+        # config.json. With the seam toggle armed (EXL3_LOOPED_QWEN=1) and a
+        # loopable Qwen4 config that does not carry loop_config itself, derive
+        # the augmented dict (looped arch string + injected loop_config) and
+        # hand it to the looped config class. Toggle OFF, configs that already
+        # carry loop_config (the X3 contract) and non-loop archs all take the
+        # untouched path below.
+        derived = None
+        if int(os.environ.get("EXL3_LOOPED_QWEN", "0")):
+            from exllamav3.architecture.qwen4_exp_loop import derive_looped_config
+            derived = derive_looped_config(directory, config_dict)
+        if derived is not None:
+            arch = derived["architectures"][0]
         assert arch in architectures, f"Unknown architecture {arch} in {config_filename}"
 
         arch_def = architectures[arch]
         config_class = arch_def["config_class"]
         # config = config_class(directory, arch_override = arch_override, **kwargs)
-        config = config_class(directory, **kwargs)
+        if derived is not None:
+            config = config_class(directory, derived_config=derived, **kwargs)
+        else:
+            config = config_class(directory, **kwargs)
         return config
 
 
