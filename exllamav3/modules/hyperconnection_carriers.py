@@ -98,10 +98,18 @@ def _validate_staged(mod: nn.Module, staged: Dict[str, torch.Tensor]) -> Dict[st
     for name, val in staged.items():
         tgt = _resolve_buf(mod, name)
         if tuple(tgt.shape) != tuple(val.shape):
-            raise ValueError(
-                f"Buffer shape mismatch for {type(mod).__name__}.{name}: "
-                f"expected {tuple(tgt.shape)}, got {tuple(val.shape)}"
-            )
+            # Looped-Qwen4-35B producers store some carriers per-stream
+            # ([hc, H, r]) where buffers are stream-contiguous flat rows
+            # ([hc*H, r]): a row-major reshape is memory-order-identical
+            # (flatten of stream-row order == the flat layout). Different
+            # numel stays RED. X3 tensors already arrive flat — no-op there.
+            if val.numel() == tgt.numel():
+                staged[name] = val = val.reshape(tuple(tgt.shape))
+            else:
+                raise ValueError(
+                    f"Buffer shape mismatch for {type(mod).__name__}.{name}: "
+                    f"expected {tuple(tgt.shape)}, got {tuple(val.shape)}"
+                )
     return staged
 
 
