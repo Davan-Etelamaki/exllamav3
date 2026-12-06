@@ -114,11 +114,10 @@ _TOUCH_INTERVAL = 60
 # Bump when a change to the code alters the bytes of a page image or a checkpoint (a kernel or module computing
 # K/V differently, a new checkpoint layout). Part of the fingerprint, so existing caches are left alone until
 # then; the version string and the model/cache identity cover the rest.
-# Held at 2 deliberately. The tuple-layer-key fix does NOT change page or checkpoint bytes: rung-4's fused K/V
-# conv prepare and the per-tile attention reordering are both proven bit-identical, and a pre-encoding state
-# blob is detected at read by _is_legacy_layer_key and dropped as a clean miss. A bump here rotates the store
-# directory identity and strands the live tier, doubling the rewrite against the drive-wear
-# limit. Invalidating a key shape at the reader keeps those pages warm.
+# Prefer reader-side invalidation over a bump when stored bytes are unchanged: a key-shape
+# mismatch (_is_legacy_layer_key) drops the old entries as clean misses and keeps every other
+# page warm, while a bump rotates the store directory identity and forces a full rewrite of the
+# live tier against the drive-wear limit. Bump only when a change actually alters the bytes.
 # v3: the v1.7.0 upstream rebase changed K/V numerics (default-ON int8 prefill igemm path,
 # fused Hadamard/activation norms, deferred residual fold)
 # without a bump; pages and recurrent checkpoints written by the pre-rebase engine were
