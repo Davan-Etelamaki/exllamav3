@@ -82,7 +82,7 @@ class _RoutingGraph:
                 self._prelude()
         torch.cuda.current_stream().wait_stream(s)
         self.g = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(self.g):
+        with torch.cuda.graph(self.g, capture_error_mode = "thread_local"):
             self.outs = self._prelude()
 
     def _prelude(self):

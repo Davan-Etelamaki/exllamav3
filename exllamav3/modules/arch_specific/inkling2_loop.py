@@ -1832,7 +1832,7 @@ class InklingAttention(Module):
                 torch.cuda.current_stream().wait_stream(stream)
                 params.pop("dev_cache", None)
                 graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph, capture_error_mode = "relaxed"):
+                with torch.cuda.graph(graph, capture_error_mode = "thread_local"):
                     static_out = body(params)
                 params.pop("dev_cache", None)
                 slot["graph"] = graph

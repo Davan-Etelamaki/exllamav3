@@ -312,7 +312,7 @@ class ForwardGraphRunner:
                 if isinstance(pk, dict):
                     pk.pop("dev_cache", None)  # pk snapshotted pre-warmup ()
                 g = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(g, capture_error_mode = "relaxed"):
+                with torch.cuda.graph(g, capture_error_mode = "thread_local"):
                     static_out = forward_fn(**forward_kwargs)
                 if isinstance(pk, dict):
                     pk.pop("dev_cache", None)
