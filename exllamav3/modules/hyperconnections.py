@@ -671,8 +671,11 @@ class GatedResidual(Module):
         (dev, numel, dtype, tag) lookup returns one tensor until the cache regrows the
         bucket; if it regrows, our held view keeps the older buffer alive and remains a
         consistent scratch for this site (gr_mix writes and reads it within one call), so
-        aliasing between generations is benign. Built outside inference mode so a
-        warmup-pass view can never poison serving (same contract as GTensorCache)."""
+        aliasing between generations is benign. The post output has two slots: a folded
+        mix reads the previous site's post while writing its own (the kernel rejects the
+        pair aliasing), so callers pick the slot their post_prev does not occupy. Built
+        outside inference mode so a warmup-pass view can never poison serving (same
+        contract as GTensorCache)."""
         vkey = (str(dev), R, M, self.use_combine)
         vcache = getattr(self, "_gr_mix_views", None)
         if vcache is None:
@@ -681,9 +684,13 @@ class GatedResidual(Module):
         if got is None:
             with torch.inference_mode(False):
                 dots = g_tensor_cache.get_bucketed(dev, R * M * H, torch.float, "gr_mix_dots").view(R, M, H)
-                post = g_tensor_cache.get_bucketed(dev, R * H, torch.float, "gr_mix_post").view(R, H) if self.use_combine else None
+                if self.use_combine:
+                    post = g_tensor_cache.get_bucketed(dev, R * H, torch.float, "gr_mix_post").view(R, H)
+                    post_b = g_tensor_cache.get_bucketed(dev, R * H, torch.float, "gr_mix_post_b").view(R, H)
+                else:
+                    post = post_b = None
                 mixed = g_tensor_cache.get_bucketed(dev, R * Dh, torch.half, "gr_mix_mixed").view(R, Dh)
-            got = (dots, post, mixed)
+            got = (dots, post, post_b, mixed)
             if len(vcache) >= 16:
                 vcache.clear()
             vcache[vkey] = got
@@ -766,11 +773,14 @@ class GatedResidual(Module):
                     hc_flush(params)
             M = self.proj_m + 1
             if cached:
-                dots, post, mixed = self._gr_mix_bufs(dev, R, M, H, Dh)
+                dots, post, post_b, mixed = self._gr_mix_bufs(dev, R, M, H, Dh)
             else:
                 dots = ws(R * M * H, torch.float, "gr_mix_dots").view(R, M, H)
                 post = ws(R * H, torch.float, "gr_mix_post").view(R, H) if self.use_combine else None
+                post_b = ws(R * H, torch.float, "gr_mix_post_b").view(R, H) if self.use_combine else None
                 mixed = ws(R * Dh, torch.half, "gr_mix_mixed").view(R, Dh)
+            if post is not None and post_prev is not None and post.data_ptr() == post_prev.data_ptr():
+                post = post_b
             ext.gr_mix(s3, xw, self.proj_h[: self.proj_m], self.upx_h, self.w_h, self.rms_eps, dots, post, mixed,
                        y_prev, post_prev)
         elif self.tiled:
