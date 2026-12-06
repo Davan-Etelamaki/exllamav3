@@ -193,7 +193,7 @@ def _stage_pool_ceiling_pages(device, h: int, half_d: int):
         total_bytes = None
     if not total_bytes:
         return None
-    page_bytes = 2 * PAGE_SIZE * h * (half_d * 2) * torch.finfo(torch.float16).bitsize // 8
+    page_bytes = 2 * PAGE_SIZE * h * (half_d * 2) * torch.finfo(torch.float16).bits // 8
     return int(frac * total_bytes) // page_bytes
 
 
