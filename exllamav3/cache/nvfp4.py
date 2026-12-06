@@ -175,12 +175,35 @@ def _nvfp4_quant_append_kernel(
 
 _stage_pools: dict = {}
 
+# Persistent staging pool budget: fraction of the device's total VRAM that the cached
+# pools may hold at most, counted per (device, kv-shape) key. None removes the bound.
+_STAGE_POOL_BUDGET_FRACTION = 1.0 / 8.0
+
+
+def _stage_pool_ceiling_pages(device, h: int, half_d: int):
+    """Upper bound in pages for the persistent pool of one (device, kv-shape) key, or
+    None when the bound is disabled or device properties are unavailable."""
+    frac = _STAGE_POOL_BUDGET_FRACTION
+    if frac is None:
+        return None
+    try:
+        total_bytes = torch.cuda.get_device_properties(torch.device(device).index or 0).total_memory \
+            if torch.cuda.is_available() else None
+    except Exception:
+        total_bytes = None
+    if not total_bytes:
+        return None
+    page_bytes = 2 * PAGE_SIZE * h * (half_d * 2) * torch.finfo(torch.float16).bitsize // 8
+    return int(frac * total_bytes) // page_bytes
+
 
 def _stage_pool(total: int, h: int, half_d: int, device) -> tuple:
-    # Cached fp16 staging pool keyed by (device, kv-shape), reused across calls instead of
-    # a fresh torch.empty per attention layer per pass. Sized from the allocation site's
-    # total and zero-initialised on every (re)allocation so a reused pool never arrives
-    # dirty; capacity grows geometrically.
+    # Cached fp16 staging pool: reused across calls keyed by (device, kv-shape)
+    # instead of a fresh torch.empty per attention layer per pass, sized from the allocation
+    # site's own total and zero-initialised on every (re)allocation so a reused pool
+    # never arrives dirty. Growth policy: geometric doubling, capped at the budget share
+    # of device VRAM; a request above the cap stages through per-call buffers instead of
+    # growing the persistent pool.
     """Return (ks_pool, vs_pool) with at least `total` pages of (PAGE_SIZE, h, half_d*2) fp16.
     Consumers take a [:total] slice; the dequant write covers every slot the remapped
     block_table references, so reuse only exposes stale data at slots no sequence points at
@@ -189,7 +212,12 @@ def _stage_pool(total: int, h: int, half_d: int, device) -> tuple:
     key = (str(device), h, half_d)
     cap, ks_p, vs_p = _stage_pools.get(key, (0, None, None))
     if cap < total:
-        cap = max(total, 2 * cap)
+        ceiling = _stage_pool_ceiling_pages(device, h, half_d)
+        if ceiling is not None and total > ceiling:
+            ks_p = torch.zeros((total, PAGE_SIZE, h, half_d * 2), dtype = torch.float16, device = device)
+            vs_p = torch.zeros_like(ks_p)
+            return ks_p, vs_p
+        cap = min(max(total, 2 * cap), ceiling) if ceiling is not None else max(total, 2 * cap)
         ks_p = torch.zeros((cap, PAGE_SIZE, h, half_d * 2), dtype = torch.float16, device = device)
         vs_p = torch.zeros_like(ks_p)
         _stage_pools[key] = (cap, ks_p, vs_p)
