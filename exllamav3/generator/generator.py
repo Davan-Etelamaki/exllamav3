@@ -43,6 +43,7 @@ from .cpu_cache import CPUPageCache
 from .disk_cache import DiskPageCache
 from .draft_confidence import DraftConfidenceCalibrator
 from . import depth_telemetry as _dt
+from . import draft_cell_telemetry as _dct
 from ..model.moe_cpu_host import set_moe_cpu_hot
 from ..modules.block_sparse_mlp_cpu import promote_tick
 from .job import Job
@@ -370,6 +371,8 @@ class Generator:
         self.draft_max_rows = max(0, draft_max_rows or 0)
         self._draft_window_last = None
         self.record_draft_stats = record_draft_stats
+        # (rows, ctx bucket, width) cell counters; None unless EXL3_DRAFT_CELL_TEL=1
+        self._dcell_stats = _dct.new_rec()
         max_q_size = max(self.max_draft_tokens + 1, max_q_size)
 
         # Chunking/partitioning
@@ -2290,6 +2293,8 @@ class Generator:
                 _dt.record(job._depth_rec, W, acc)
             if self.record_draft_stats:
                 job.draft_stats.append((job.new_tokens, W, acc))
+            if self._dcell_stats is not None:
+                self._dcell_stats.record(job.get_max_seq_len(), rows, W, acc)
             pend = getattr(job, "_replay_pending", None)
             if pend is not None:
                 # Hazard-adaptive width bandit, same transitions as the single-pass path
@@ -3193,6 +3198,9 @@ class Generator:
                             draft_tokens.shape[-1],
                             accepted_length - 1,
                         ))
+                    if self._dcell_stats is not None:
+                        self._dcell_stats.record(job.get_max_seq_len(), rows,
+                                                 draft_tokens.shape[-1], accepted_length - 1)
 
                 # The last sampled token leads the next forward
                 self.model.prefetch_tokens([sd_tokens[i] if sd_fast else sampled_token.item()])
