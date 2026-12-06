@@ -36,6 +36,13 @@ _MARGIN_MIB = int(os.environ.get("EXL3_FWD_GRAPH_MARGIN_MIB",
 # rotation), this file reads it to lift the veto. DEFAULT OFF ("0"): the veto and its log
 # lines stay in force until capture/replay is proven on a hybrid boot.
 _GDN_EXEMPT = os.environ.get("EXL3_FWD_GRAPH_GDN_EXEMPT", "0") != "0"
+# Capture-mode exemption of the InklingAttention global gather from the eligibility veto.
+# Same env name as the forcing knob in modules/arch_specific/inkling2_loop.py: that module reads
+# it to pad the gather to the block-table bucket ceiling and drive row extents from device
+# lengths inside the capture window below, this file reads it to lift the veto. DEFAULT OFF
+# ("0"): the veto and its log lines stay in force until capture/replay is proven on a boot with
+# global layers. The rule shape follows the GDN opt-in above, with the same inverted default.
+_INKLING_ATTN_EXEMPT = os.environ.get("EXL3_FWD_GRAPH_INKLING_ATTN_EXEMPT", "0") != "0"
 
 # Window in which a forward is being warmed and captured (see ForwardGraphRunner.run). The
 # forcing predicate in gated_delta_net treats warmups as capture work too: the two warmup
@@ -84,6 +91,32 @@ def gdn_exempt_active() -> bool:
     return gdn_capture_forcing()
 
 
+_inkling_attn_exempt_logged = False
+
+
+def _log_inkling_attn_exempt_once():
+    # Positive control for the exemption: a boot that becomes eligible on a global layer must
+    # say why, or a zero-capture lane is indistinguishable from a vetoed one.
+    global _inkling_attn_exempt_logged
+    if _inkling_attn_exempt_logged:
+        return
+    _inkling_attn_exempt_logged = True
+    logger.info("[GS] whole-forward graph: InklingAttention exempted from the eligibility veto "
+                "(EXL3_FWD_GRAPH_INKLING_ATTN_EXEMPT); its global gather pads to the bucket "
+                "ceiling and drives row extents from device lengths inside the capture window "
+                "— capture/replay correctness is boot-pending until a first REPLAY is logged")
+
+
+def inkling_attn_exempt_active() -> bool:
+    """True only when the knob is on AND the module itself reports the forcing: eligibility and
+    forcing read the same truth variable (inkling2_loop.inkling_attn_capture_forcing), so the
+    veto can never lift for an InklingAttention whose gather still bakes host-derived shapes."""
+    if not _INKLING_ATTN_EXEMPT:
+        return False
+    from exllamav3.modules.arch_specific.inkling2_loop import inkling_attn_capture_forcing
+    return inkling_attn_capture_forcing()
+
+
 def make_key(rows, ids_width, use_offsets, has_draft, state_ids, max_pages_batch):
     """
     Signature a captured round may be replayed for, bucketed on block-table width only.
@@ -121,7 +154,10 @@ def unsafe_types():
       surfaces as a tensor-expanded-size error at that zero-fill. Even where a round fits,
       maxlen moves with context, so every decode step is a
       new capture: whole-forward replay cannot pay for this path until the gather is padded to a
-      fixed ceiling and driven from device lengths.
+      fixed ceiling and driven from device lengths. EXEMPTED under
+      EXL3_FWD_GRAPH_INKLING_ATTN_EXEMPT (see inkling_attn_exempt_active): with the knob on the
+      global gather pads to the block-table bucket ceiling and reads row extents from device
+      lengths inside the capture window, which removes both objections for the captured region.
     - InklingMoE: routed-expert host syncs in the inkling wrapper, carried on BlockSparseMLP's
       measured grounds (not yet separately measured on this pack).
     """
@@ -156,6 +192,17 @@ def is_unsafe_module(sub):
         from exllamav3.modules.gated_delta_net import GatedDeltaNet
         if isinstance(sub, GatedDeltaNet):
             _log_gdn_exempt_once()
+            return False
+    # Graph-veto exemption, third instance: an InklingAttention is vetoed because its global
+    # gather sizes the zero-fill from per-step host extents. With the knob on, the module
+    # reports it pads the gather to the block-table bucket ceiling and reads row extents from
+    # device lengths inside the capture window (inkling_attn_capture_forcing), so the outer
+    # capture is safe to record it. Knob off (default) ⇒ this branch never fires and the veto
+    # stays in force.
+    if inkling_attn_exempt_active():
+        from exllamav3.modules.arch_specific.inkling2_loop import InklingAttention
+        if isinstance(sub, InklingAttention):
+            _log_inkling_attn_exempt_once()
             return False
     return isinstance(sub, unsafe_types())
 

@@ -181,6 +181,37 @@ def attn_extent_bucket(need: int, ceiling: int, floor: int = _ATTN_EXTENT_FLOOR)
     return min(max(bucket, int(floor)), int(ceiling))
 
 
+# INKLING-ATTN-GRAPH-EXEMPT: capture-mode eligibility exemption of the global-layer gather from
+# the whole-forward graph veto (EXL3_FWD_GRAPH_INKLING_ATTN_EXEMPT, default OFF ⇒ vendor
+# behaviour untouched). The veto stands because _gather_global sizes the gathered K/V from
+# per-step host extents, so a captured shape moves every token (named by the eligibility scan in
+# generator/fwd_graph.py). When this knob is ON, the global gather inside the runner's capture
+# window pads to the block-table bucket ceiling and drives row extents from device-side lengths,
+# so no per-step host value shapes anything the graph bakes. The forcing and the eligibility rule
+# in fwd_graph.py read one truth variable (inkling_attn_capture_forcing) so the rule can never
+# claim an exemption this module does not honour.
+_ATTN_GATHER_EXEMPT = _os.environ.get("EXL3_FWD_GRAPH_INKLING_ATTN_EXEMPT", "0") != "0"
+
+
+def inkling_attn_capture_forcing() -> bool:
+    """Truth variable consumed by BOTH the padded gather arm in _gather_global and the
+    eligibility rule in generator/fwd_graph.py (INKLING-ATTN-GRAPH-EXEMPT). Off by default ⇒
+    today's veto stands."""
+    return _ATTN_GATHER_EXEMPT
+
+
+def _capture_forces_padded_gather() -> bool:
+    """True only while THIS forward is being warmed for / baked into an outer capture: a stream
+    that is actively capturing, or the runner's capture window. Short-circuits on the knob, so an
+    off-knob boot pays nothing and every eager decode round keeps its exact-fit gather."""
+    if not _ATTN_GATHER_EXEMPT:
+        return False
+    if _capturing():
+        return True
+    from ..generator.fwd_graph import in_capture_window  # lazy: no import cycle at load
+    return in_capture_window()
+
+
 class AttnGraphLedger:
     """Per-layer admission, eviction and telemetry for piecewise attention graphs. Pure python:
     the fence drives it directly, no CUDA and no Config (tests/cpu/inkling_attn_graph_fence.py).
@@ -1590,7 +1621,7 @@ class InklingAttention(Module):
             block_table = get_for_device(params, "block_table", self.device)
             inst = params.get("layer_instance") or 0
             cache.update_layer_direct(self.layer_idx, cache_seqlens, block_table, kh, vh, t, inst)
-            kv_cat_k, kv_cat_v, kv_lens = self._gather_global(
+            kv_cat_k, kv_cat_v, kv_cols, kv_valid, kv_lens = self._gather_global(
                 cache, cache_seqlens, block_table, inst, kh, vh, t, params)
             # Checked per call: the fuse arms swap the attend method, the OFF arm is the served body
             ip = self.config.infer_params
@@ -1599,13 +1630,25 @@ class InklingAttention(Module):
                       else self._attend_one_keytile if ip.inkling_attn_keytile else self._attend_one)
             self._l2win_round(q, b)                 # gate off: returns without touching the extension
             outs = []
-            for bi in range(b):
-                S = kv_lens[bi]
-                kv_pos = torch.arange(S, device = q.device)
-                o = attend(
-                    q[bi], kv_cat_k[bi][:S], kv_cat_v[bi][:S], rel_small[bi], sink[bi], pos_row[bi],
-                    kv_pos)
-                outs.append(o.transpose(0, 1))                            # (T,h,d)
+            if kv_cols is not None:
+                # Capture arm (INKLING-ATTN-GRAPH-EXEMPT): every row attends the padded bucket
+                # width with a shared kv_pos; kv_valid removes each row's padded columns from
+                # the softmax exactly as the per-row slice did on the control arm, and no
+                # per-token host extent shapes anything here.
+                kv_pos = torch.arange(kv_cols, device = q.device)
+                for bi in range(b):
+                    o = attend(
+                        q[bi], kv_cat_k[bi], kv_cat_v[bi], rel_small[bi], sink[bi], pos_row[bi],
+                        kv_pos, kv_valid = kv_valid[bi])
+                    outs.append(o.transpose(0, 1))                            # (T,h,d)
+            else:
+                for bi in range(b):
+                    S = kv_lens[bi]
+                    kv_pos = torch.arange(S, device = q.device)
+                    o = attend(
+                        q[bi], kv_cat_k[bi][:S], kv_cat_v[bi][:S], rel_small[bi], sink[bi], pos_row[bi],
+                        kv_pos)
+                    outs.append(o.transpose(0, 1))                            # (T,h,d)
             attn = torch.stack(outs).reshape(b, t, -1).contiguous()
 
         gate = torch.sigmoid(self.gate.forward(h_q, params).float())
@@ -1891,6 +1934,12 @@ class InklingAttention(Module):
         layer = cache.layers[self.layer_idx, inst]
         b = kh.shape[0]
         lens = [int(host_seqlens[i]) + t for i in range(b)]
+        if _capture_forces_padded_gather():
+            # Whole-forward graph capture arm (INKLING-ATTN-GRAPH-EXEMPT): return the padded
+            # gather instead of the exact fit. _gather_padded keeps every shape and index on
+            # bucket geometry or device-resident values, which is what the eligibility veto in
+            # generator/fwd_graph.py says the exact-fit arms lack.
+            return self._gather_padded(layer, cache_seqlens, block_table, b, t, lens)
         maxlen = max(lens)
 
         _dbg = _os.environ.get("INKLING_DEBUG")
@@ -1914,7 +1963,7 @@ class InklingAttention(Module):
             if _dbg:
                 print(f"  NVFP4 ks={_st(ks):.4f} vs={_st(vs):.4f} kk={_st(kk):.4f} vv={_st(vv):.4f}",
                       flush = True)
-            return kk, vv, lens
+            return kk, vv, None, None, lens
 
         k_cache, v_cache = layer.get_kv(cache_seqlens, block_table, -1)
         kk = torch.zeros((b, maxlen) + k_cache.shape[2:], dtype = k_cache.dtype, device = k_cache.device)
@@ -1924,7 +1973,47 @@ class InklingAttention(Module):
             phys = block_table[i, :nb].long()
             kk[i, :lens[i]] = k_cache[phys].reshape(-1, k_cache.shape[2], k_cache.shape[3])[:lens[i]]
             vv[i, :lens[i]] = v_cache[phys].reshape(-1, v_cache.shape[2], v_cache.shape[3])[:lens[i]]
-        return kk, vv, lens
+        return kk, vv, None, None, lens
+
+    def _gather_padded(self, layer, cache_seqlens, block_table, b, t, lens):
+        """Fixed-ceiling global gather for the whole-forward graph capture region
+        (INKLING-ATTN-GRAPH-EXEMPT).
+
+        The column count is the block-table bucket (table width × PAGE_SIZE): it is part of the
+        runner's capture key (fwd_graph.make_key keeps max_pages_batch), so the shape is constant
+        for a graph's whole life instead of tracking the per-token max extent. Row extents are
+        device-resident: kv_valid marks columns at or past each row's real length and the same
+        multiply zeroes them, so a replay never reads stale pool or page storage at those
+        columns — the mask is the initialization for them, as ring_read's does for padded ring
+        columns. Gather indices stay in range everywhere: unused block_table / bt_stage columns
+        repeat an existing page, whose garbage value the zero-multiply erases. lens ride the
+        return only as telemetry; no host value on this arm feeds a shape or an index.
+        Returns (kk, vv, cols, kv_valid, lens)."""
+        cols = int(block_table.shape[1]) * PAGE_SIZE
+        dev = block_table.device
+        col = torch.arange(cols, device = dev)
+        page_col = col // PAGE_SIZE
+        row_col = col % PAGE_SIZE
+        if hasattr(layer, "stage_range"):
+            # stage_range's remapped block_table pairs each logical page with its pool page;
+            # its width differs between the CUDA tier (bucket width + one spare page) and the
+            # CPU fallback tier (largest live page count), so clamping column lookups to it
+            # bounds every gather index on either tier.
+            ks, vs, bt_stage = layer.stage_range(cache_seqlens, block_table, t)
+            tbl = bt_stage.long()[:, page_col.clamp(max = bt_stage.shape[1] - 1)]
+            src_k, src_v = ks, vs
+        else:
+            src_k, src_v = layer.get_kv(cache_seqlens, block_table, -1)
+            tbl = block_table.long()[:, page_col]
+        lin = (tbl * PAGE_SIZE + row_col).reshape(-1)          # (b*cols) flat row indices
+        kv_valid = col[None, :] < (cache_seqlens.long() + t)[:, None]
+        colmask = kv_valid.to(src_k.dtype).view(b, cols, 1, 1)
+        kk = src_k.reshape(-1, *src_k.shape[2:])[lin].view(b, cols, *src_k.shape[2:]) * colmask
+        vv = src_v.reshape(-1, *src_v.shape[2:])[lin].view(b, cols, *src_v.shape[2:]) * colmask
+        if _INKLING_DBG:
+            print(f"GATHER-PADDED L{self.layer_idx:02d} cls={type(layer).__name__} "
+                  f"cols={cols} lens={lens}", flush = True)
+        return kk, vv, cols, kv_valid, lens
 
 
 def repeat_kv_heads(x: torch.Tensor, n_rep: int) -> torch.Tensor:
