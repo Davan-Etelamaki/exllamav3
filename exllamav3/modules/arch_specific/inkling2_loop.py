@@ -208,7 +208,7 @@ def _capture_forces_padded_gather() -> bool:
         return False
     if _capturing():
         return True
-    from ..generator.fwd_graph import in_capture_window  # lazy: no import cycle at load
+    from ...generator.fwd_graph import in_capture_window  # lazy: no import cycle at load
     return in_capture_window()
 
 

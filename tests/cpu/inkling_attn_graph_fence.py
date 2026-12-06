@@ -393,9 +393,16 @@ for needle in ('cache.update_layer_direct(self.layer_idx, cache_seqlens, block_t
                'q[bi], kv_cat_k[bi][:S], kv_cat_v[bi][:S], rel_small[bi], sink[bi], pos_row[bi], kv_pos'):
     check(f"global branch still contains: {needle[:58]}…",
           needle.replace(" ", "") in global_branch.replace(" ", ""))
-for banned in ("_attn_graphs", "kv_valid", "attn_capture_key", "ring_geometry"):
+# INKLING-ATTN-GRAPH-EXEMPT puts a padded gather arm on this branch by contract: kv_valid
+# is named there as the capture arm's column mask, bounded by
+# tests/cpu/inkling_attn_gather_pad_fence.py, so it leaves the banned list; the remaining
+# names must still never appear on the global branch.
+for banned in ("_attn_graphs", "attn_capture_key", "ring_geometry"):
     check(f"global branch names no graph machinery ({banned})",
           banned not in global_branch)
+check("global branch names kv_valid only through the exempted padded-capture arm",
+      "kv_valid = kv_valid[bi]" in global_branch.replace(" ", "")
+      or "kv_valid" not in global_branch)
 gather = ast.unparse(METHODS["InklingAttention"]["_gather_global"])
 check("_gather_global unchanged (host lengths via _host_lens, no graph state)",
       "_host_lens(params, cache_seqlens)" in gather and "_attn_graph" not in gather)
