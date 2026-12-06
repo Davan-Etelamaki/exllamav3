@@ -864,6 +864,10 @@ class Generator:
                     optional, if SD enabled:
                         "accepted_draft_tokens": int
                         "rejected_draft_tokens": int
+                        "gs_hit_accepted_draft_tokens": int  - store-hit segment of accepted; hit+miss equals the total
+                        "gs_miss_accepted_draft_tokens": int
+                        "gs_hit_rejected_draft_tokens": int  - store-hit segment of rejected; hit+miss equals the total
+                        "gs_miss_rejected_draft_tokens": int
 
                 "text": str  - streamed text output. Does not include prefix from healed token, or stop string
                 "token_ids": torch.Tensor  - output tokens, shape (1, n)
@@ -2250,7 +2254,7 @@ class Generator:
                         row_done[j] = True
                         break
 
-                    job.accepted_draft_tokens += 1
+                    job.credit_accepted(1)
                     accepted_drafts[j] += 1
                     for f in job.filters:
                         if not f.is_active: continue
@@ -2286,7 +2290,7 @@ class Generator:
             total_acc += acc
             rej = W - acc
             if rej > 0:
-                job.rejected_draft_tokens += rej
+                job.credit_rejected(rej)
             accepted_lengths.append(1 + acc)
             if job._depth_rec is not None:
                 _dt.record(job._depth_rec, W, acc)
@@ -2748,7 +2752,7 @@ class Generator:
             num_rejected = batch_logits.shape[1] - 1 - i_
             if num_rejected == 0:
                 return 0
-            job_.rejected_draft_tokens += num_rejected
+            job_.credit_rejected(num_rejected)
 
             # Rewind recurrent states
             if batch_states_ is not None:
@@ -3033,11 +3037,13 @@ class Generator:
                     if eos:
                         num_unresolved = batch_logits.shape[1] - 1 - i if draft_tokens is not None else 0
                         if num_unresolved:
-                            job.rejected_draft_tokens += num_unresolved
+                            job.credit_rejected(num_unresolved)
                             for r_ in reversed(results):
                                 if r_.get("eos") and r_["job"] is job:
                                     if "rejected_draft_tokens" in r_:
                                         r_["rejected_draft_tokens"] = job.rejected_draft_tokens
+                                        r_["gs_hit_rejected_draft_tokens"] = job.gs_hit_rejected_draft_tokens
+                                        r_["gs_miss_rejected_draft_tokens"] = job.gs_miss_rejected_draft_tokens
                                     break
                             # per-request summary (logging-only): totals survive system
                             # crowding of the per-round budget, so probe requests are always readable
@@ -3057,7 +3063,7 @@ class Generator:
                         job.checkpoint_rewound = False
                         rewound_jobs.add(id(job))
                         if draft_tokens is not None:
-                            job.rejected_draft_tokens += batch_logits.shape[1] - 1 - i
+                            job.credit_rejected(batch_logits.shape[1] - 1 - i)
                             rejected = -1
                         break
 
@@ -3077,7 +3083,7 @@ class Generator:
 
                         # Accept draft token
                         else:
-                            job.accepted_draft_tokens += 1
+                            job.credit_accepted(1)
                             accepted_length += 1
 
                             # Advance filters

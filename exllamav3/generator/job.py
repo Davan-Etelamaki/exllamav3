@@ -292,6 +292,13 @@ class Job:
         self.time_generate = rq_state.get("time_generate", 0.0)
         self.accepted_draft_tokens = rq_state.get("accepted_draft_tokens", 0)
         self.rejected_draft_tokens = rq_state.get("rejected_draft_tokens", 0)
+        # Store-hit/store-miss segments of the two tallies: hit counts rounds where the
+        # shared corpus bank served the draft window; miss counts every other source.
+        self.gs_hit_accepted_draft_tokens = rq_state.get("gs_hit_accepted_draft_tokens", 0)
+        self.gs_miss_accepted_draft_tokens = rq_state.get("gs_miss_accepted_draft_tokens", 0)
+        self.gs_hit_rejected_draft_tokens = rq_state.get("gs_hit_rejected_draft_tokens", 0)
+        self.gs_miss_rejected_draft_tokens = rq_state.get("gs_miss_rejected_draft_tokens", 0)
+        self._gs_window_hit = False
         self._depth_rec = _dt.new_rec(rq_state)
         self.rq_prompt_tokens = rq_state.get("prompt_tokens")
         self.rq_cached = rq_state.get("cached")
@@ -984,7 +991,11 @@ class Job:
                 if self.generator.draft_model or self.generator.ngram_match_min or self.generator.hybrid_draft_tokens:
                     r.update({
                         "accepted_draft_tokens": self.accepted_draft_tokens,
-                        "rejected_draft_tokens": self.rejected_draft_tokens
+                        "rejected_draft_tokens": self.rejected_draft_tokens,
+                        "gs_hit_accepted_draft_tokens": self.gs_hit_accepted_draft_tokens,
+                        "gs_miss_accepted_draft_tokens": self.gs_miss_accepted_draft_tokens,
+                        "gs_hit_rejected_draft_tokens": self.gs_hit_rejected_draft_tokens,
+                        "gs_miss_rejected_draft_tokens": self.gs_miss_rejected_draft_tokens,
                     })
                     if self._depth_rec is not None:
                         r["draft_depth"] = _dt.export(self._depth_rec, lane = self.identifier)
@@ -1288,6 +1299,10 @@ class Job:
             "rq_new_tokens": self.rq_new_tokens + self.new_tokens,
             "accepted_draft_tokens": self.accepted_draft_tokens,
             "rejected_draft_tokens": self.rejected_draft_tokens,
+            "gs_hit_accepted_draft_tokens": self.gs_hit_accepted_draft_tokens,
+            "gs_miss_accepted_draft_tokens": self.gs_miss_accepted_draft_tokens,
+            "gs_hit_rejected_draft_tokens": self.gs_hit_rejected_draft_tokens,
+            "gs_miss_rejected_draft_tokens": self.gs_miss_rejected_draft_tokens,
             "draft_depth": _dt.export(self._depth_rec, lane = self.identifier),
             "prompt_tokens": self.rq_prompt_tokens or len(seq.input_ids),
             "cached": self.rq_cached if self.rq_cached is not None else (
@@ -2169,6 +2184,7 @@ class Job:
         # Update SAM with current history and find longest suffix
         seq = self.sequences[0].sequence_ids.torch()
         beg, end = self.suffix_match(seq)
+        from_store = False
 
         # Grab continuation after longest match or return empty seq
         if end - beg >= self.generator.ngram_match_min:
@@ -2181,4 +2197,28 @@ class Job:
             # Prefer live context on ties; an exhausted occurrence offers no draft.
             if corpus_draft.numel() and (not draft.numel() or matched > end - beg):
                 draft = corpus_draft
+                from_store = True
+        # Tag which source served this window so acceptance tallies split into
+        # store-hit vs store-miss segments at the credit sites.
+        self._gs_window_hit = from_store
         return draft
+
+
+    def credit_accepted(self, n: int):
+        """Credit accepted draft tokens to the total and to this window's
+        store-hit or store-miss segment; the segments sum to the total."""
+        self.accepted_draft_tokens += n
+        if self._gs_window_hit:
+            self.gs_hit_accepted_draft_tokens += n
+        else:
+            self.gs_miss_accepted_draft_tokens += n
+
+
+    def credit_rejected(self, n: int):
+        """Credit rejected draft tokens to the total and to this window's
+        store-hit or store-miss segment; the segments sum to the total."""
+        self.rejected_draft_tokens += n
+        if self._gs_window_hit:
+            self.gs_hit_rejected_draft_tokens += n
+        else:
+            self.gs_miss_rejected_draft_tokens += n
