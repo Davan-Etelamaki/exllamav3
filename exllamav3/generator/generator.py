@@ -3140,7 +3140,7 @@ class Generator:
                             _dg = [d for d, _ in _sp]; _tg = [t for _, t in _sp]
                             _eg = [int(d == t) for d, t in _sp]
                         _lg = int(job.current_device_ids.shape[1]) if job.current_device_ids is not None else -1
-                        logger.debug(f"R #{self._wg_n} fast={sd_fast} j={j} W={_Wg} "
+                        logger.info(f"R #{self._wg_n} fast={sd_fast} j={j} W={_Wg} "
                               f"acc={accepted_length - 1} prop={_Wg - 1} len={_lg} "
                               f"draft={_dg} tgt={_tg} eq={_eg}", flush = True)
                     pend = getattr(job, "_replay_pending", None)
