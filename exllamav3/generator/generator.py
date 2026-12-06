@@ -32,7 +32,6 @@ _CHUNK_VERIFY_CAP = 16  # sub-round width: 1 lead token + 15 draft columns
 
 from ..ext import exllamav3_ext as ext
 from ..util import cuda_sync_active
-from ..ext import exllamav3_ext as ext
 
 logger = logging.getLogger(__name__)
 from ..util.memory import malloc_trim
