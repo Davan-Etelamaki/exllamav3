@@ -531,19 +531,38 @@ class InklingLayerState:
             self.v_state[idx].zero_()
 
     def rewind(self, slot: int, last_history: int, num_tokens: int):
-        # Speculative decoding is off for v1 and the whole-forward CUDA graph is not
-        # graph-safe for this eager-torch attention, so the only rewind issued here
-        # undoes a warmup/probe forward that had no prior real history. Zeroing the slot
-        # returns it to the pristine state that forward advanced from.
+        # A speculative pass right-flushes (window + its tokens) into the slot's conv rows,
+        # so rollback rebuilds the committed window from the staged columns and drops the
+        # rejected tail. The sliding ring needs no copy-back: reads are position-gated and
+        # the wrapper rewinds the position. A no-history pass staged nothing provisional.
         assert num_tokens >= 0 and (last_history == 0 or num_tokens <= last_history + 1), \
             f"inkling rewind: {num_tokens} tokens outside recorded history of {last_history}"
-        if self.device is None:
+        if self.device is None or last_history == 0:
             return
-        for t in self.conv_states.values():
-            t[slot].zero_()
-        if self.module.sliding:
-            self.k_state[slot].zero_()
-            self.v_state[slot].zero_()
+        kdim = self.module.conv_kernel_size
+        seqlen = last_history + 1
+        prefix = seqlen - num_tokens
+        for name, t in self.conv_states.items():
+            row = t[slot]
+            width = t.shape[-1]
+            if self.module.dynamic and name in ("k", "v"):
+                # Full-width per-tap context: trimming num_tokens shifts it right; the
+                # displaced oldest columns refill from later forwards.
+                shifted = torch.zeros_like(row)
+                if num_tokens > 0:
+                    shifted[:, num_tokens:] = row[:, :width - num_tokens]
+                else:
+                    shifted.copy_(row)
+                row.copy_(shifted)
+                continue
+            staged = min(width, kdim + seqlen)
+            off = (kdim + seqlen) - staged
+            src = (width - staged) + max(prefix, off) - off
+            avail = max(min(kdim, prefix + kdim - max(prefix, off)), 0)
+            win = row[:, src:src + avail].clone()
+            pad = kdim - avail
+            row.zero_()
+            row[:, pad:pad + avail] = win
 
     def stash(self, slot, position: int = 0):
         st = {n: host_copy(t[slot, :, :self.module.conv_kernel_size])
