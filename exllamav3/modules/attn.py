@@ -1,5 +1,6 @@
 from __future__ import annotations
 from typing_extensions import override
+import logging
 import torch
 from ..model.config import Config
 from ..util.rope import RopeSettings, RoPE
@@ -15,11 +16,81 @@ import os
 from .attention_fn.bc_attn import bc_attn_enable as _bc_attn_enable, build_bc_attn, split_form, step_extras as _bc_step_extras, MAX_BSZ as _bc_max_bsz, MAX_QLEN as _bc_max_qlen, decode_slot_ok as _bc_slot_ok
 from .short_conv import assign_conv_tails, TailLayerState
 
+logger = logging.getLogger(__name__)
+
 # Sliced Q/K/V(/G) projection bundle at decode (one mgemm over equal-width column slices);
 # EXL3_QKV_SLICE=0 falls back to the pairwise K/V and Q/G bundles
 # (off by default on ROCm: the RDNA multi-matrix GEMVs do not take sliced bundles, which would fall back to
 # the cooperative GEMM)
 _qkv_slice_enable = QKV_SLICE
+
+# PER-LAYER CUDA-GRAPH SEAM FOR PAGED SINGLE-TOKEN DECODE
+# Carries InklingAttention._sliding_capture's admission machinery (AttnGraphLedger frequency
+# filter, LRU cap, pre-capture VRAM margin gate, decline accounting, per-layer park on capture
+# failure) onto the Attention decode path built by the qwen4-family archs. This targets the
+# per-layer graph layer, not the generator-wide whole-forward lane: whole-forward keeps its own
+# eligibility rule (generator.fwd_graph.unsafe_types and the GDN exemption), and a served hybrid
+# arch vetoes it through GatedDeltaNet, so its flags cannot reach these layers. A per-layer graph
+# admits independently of that veto and, when an outer capture is in flight, declines instead of
+# nesting (replaying inside a capture is illegal).
+# Scope is a pilot by construction: single-row, single-token cached decode only. That is the hot
+# shape of the served lane and the one shape whose padded rows cannot corrupt live cache pages.
+# inkling_attn_graph stays False by default: with the flag off the seam returns before touching
+# any state and decode is unchanged, bit-identical to the served path. Capture and replay
+# correctness is only provable on the card at boot; the CPU fixture pins the pure decisions.
+# The ledger and gates are imported lazily from .arch_specific.inkling2_loop — that module
+# depends on this one through the package, and fwd_graph.py already sets the lazy-import pattern
+# for reaching it from the generator layer.
+_PG_LOG_EVERY = 8192      # seam visits per layer before an ATTN-GRAPH summary line
+_PG_WARMUPS = 2           # side-stream warmups before capture (matches the engine runner)
+_PG_MARGIN_COOLDOWN = 64  # rounds to wait after a vram-margin refusal before probing the driver
+
+
+def pg_pages_bucket(tokens: int, page_size: int = PAGE_SIZE) -> int:
+    """PAGES leg of a paged-decode capture key: the smallest power-of-two page count whose
+    span covers TOKENS. Columns past a row's live length are never read (kernels iterate to
+    the device cache_seqlens), so rounding up is safe; bucketing contexts this way makes a
+    context crossing into the next bucket one new capture (counted by the capture log line)
+    instead of one capture per token."""
+    pages = max(1, -(-int(tokens) // int(page_size)))
+    return 1 << (pages - 1).bit_length()
+
+
+def pg_decline(*, flag_on: bool, inner: bool, bsz: int, seqlen: int, cached: bool,
+               split_cache: bool, tp_reduce: bool, qsa: bool, sim_kvq: bool,
+               non_causal_spans: bool, varlen: bool, positions_on_device: bool,
+               tuple_input: bool, fp16_contiguous: bool) -> str | None:
+    """Shape/scope gate for the paged decode seam. Pure python so the CPU fixture drives every
+    branch without CUDA or a model. Returns None when the round may reach admission, else the
+    decline token. `inner` outranks every other check: it keeps the seam's own capture body from
+    re-entering the seam."""
+    if not flag_on or inner:
+        return None
+    if tuple_input:
+        return "split-inputs"
+    if not fp16_contiguous:
+        return "input-form"
+    if seqlen != 1:
+        return "multi-token"
+    if bsz != 1:
+        return "batched"            # padded rows would write K/V into live cache pages
+    if not cached:
+        return "uncached"
+    if split_cache:
+        return "split-cache"
+    if tp_reduce:
+        return "tp"
+    if qsa:
+        return "qsa"
+    if sim_kvq:
+        return "sim-kvq"
+    if non_causal_spans:
+        return "non-causal-spans"
+    if varlen:
+        return "varlen"
+    if not positions_on_device:
+        return "host-position"      # capture would bake a host position scalar into rope
+    return None
 
 
 def _sim_kvq_inplace(t: torch.Tensor, bits: int | None, compand_a: float):
@@ -1212,6 +1283,216 @@ class Attention(Module):
         self.forward(x, p2)
 
 
+    def _pg_record_decline(self, token: str, detail: str = ""):
+        """Count a decline on the shared ledger and log each token once per layer: a reason that
+        repeats every round is a fact about the traffic, already carried by the count."""
+        st = self._pg_state()
+        st["ledger"].refuse(token)
+        if token not in st["logged"]:
+            st["logged"].add(token)
+            logger.warning(f"ATTN-GRAPH arm off L{self.layer_idx:02d} paged: {token}: {detail}")
+
+
+    def _pg_state(self):
+        """Per-layer seam state, built on first use so an eager deployment never allocates it.
+        The ledger, margin gate and pool estimate are the ones the sliding-graph arm runs —
+        the same module-level machinery from arch_specific.inkling2_loop, not a parallel copy."""
+        st = getattr(self, "_pg", None)
+        if st is None:
+            from .arch_specific.inkling2_loop import (AttnGraphLedger, attn_vram_margin_ok,
+                                                      attn_pool_bytes, is_oom_error)
+            ip = self.config.infer_params
+            st = self._pg = {
+                "ledger": AttnGraphLedger(ip.inkling_attn_graph_max_graphs,
+                                          ip.inkling_attn_graph_min_hits),
+                "margin_ok": attn_vram_margin_ok,
+                "pool_bytes": attn_pool_bytes,
+                "is_oom": is_oom_error,
+                "failed": None,
+                "logged": set(),
+                "margin_wait": 0,
+                "visits": 0,
+            }
+        return st
+
+
+    def _pg_round(self, slot: dict, key, body, params_stat: dict):
+        """Warm up, capture, replay one round of a resident key. A capture failure parks THIS
+        layer (slot dropped, half-built pool returned to the allocator, eager afterwards) and
+        never disables graphs process-wide: an out-of-memory on one attention layer should not
+        retire the other layers' graphs. Mirrors InklingAttention._attn_round, including the
+        dev_cache drop that makes the capture record pinned H2D copies from the staging
+        addresses instead of the warmup's cached device copies, and the first post-capture
+        round running eager so the static buffers are repopulated before the first replay."""
+        if slot["failed"] is not None:
+            slot["stats"]["eager"] += 1
+            return body(params_stat)
+        if slot["graph"] is None:
+            try:
+                stream = torch.cuda.Stream()
+                stream.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(stream):
+                    for _ in range(_PG_WARMUPS):
+                        body(params_stat)
+                torch.cuda.current_stream().wait_stream(stream)
+                params_stat.pop("dev_cache", None)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, capture_error_mode = "relaxed"):
+                    static_out = body(params_stat)
+                params_stat.pop("dev_cache", None)
+                slot["graph"] = graph
+                slot["out"] = static_out
+                slot["stats"]["capture"] += 1
+            except Exception as err:
+                st = self._pg_state()
+                oom = st["is_oom"](err)
+                reason = f"{'capture out of memory' if oom else type(err).__name__}: {err}"
+                slot["failed"] = reason
+                st["failed"] = reason
+                st["ledger"].drop(key)
+                if torch.cuda.is_available():
+                    torch.cuda.synchronize()
+                    torch.cuda.empty_cache()
+                self._pg_record_decline("capture-oom" if oom else "capture-failed", reason)
+                slot["stats"]["eager"] += 1
+                return body(params_stat)
+            slot["stats"]["eager"] += 1
+            return body(params_stat)
+        slot["graph"].replay()
+        slot["stats"]["replay"] += 1
+        return slot["out"].clone()      # the caller must not hold storage the next replay rewrites
+
+
+    def _graph_paged_decode(self, x, bsz: int, seqlen: int, params: dict):
+        """Graph seam for cached single-token decode through the paged attention path. Returns
+        the graph output, or None to run the eager body unchanged. pg_decline names the scope;
+        admission reuses the sliding arm's ledger: frequency filter, LRU cap, pre-capture VRAM
+        margin, park on capture failure. Capture identity is (pages bucket, cache instance):
+        the graph bakes the cache layer's kernel arguments and the block-table width, and a
+        context crossing into the next pages bucket is a new key. The nested-capture decline
+        keeps this seam from replaying inside an outer capture (whole-forward graph, drafter
+        graph): replay during capture is illegal, so while an outer lane wraps this block the
+        eager body is what gets recorded."""
+        ip = self.config.infer_params
+        if not ip.inkling_attn_graph or params.get("_pg_inner"):
+            return None
+        cs_host = params.get("cache_seqlens")
+        token = pg_decline(
+            flag_on = True, inner = False, bsz = bsz, seqlen = seqlen,
+            cached = params.get("cache") is not None, split_cache = self.has_split_cache,
+            tp_reduce = self.tp_reduce, qsa = self.qsa_indexer is not None,
+            sim_kvq = params.get("sim_kvq") is not None,
+            non_causal_spans = params.get("non_causal_spans") is not None,
+            varlen = self.use_cu_seqlens and params.get("cu_seqlens") is not None,
+            positions_on_device = params.get("positions") is not None
+                                  or params.get("position_ids") is not None,
+            tuple_input = isinstance(x, tuple),
+            fp16_contiguous = isinstance(x, torch.Tensor) and x.dtype == torch.float16
+                              and x.is_contiguous())
+        if token is not None:
+            self._pg_record_decline(token)
+            return None
+        if not isinstance(cs_host, torch.Tensor) or cs_host.device.type != "cpu" \
+                or not cs_host.numel():
+            self._pg_record_decline(
+                "no-host-seqlens", "the capture bound needs a host copy of cache_seqlens")
+            return None
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            self._pg_record_decline("nested-capture")
+            return None
+        st = self._pg_state()
+        led = st["ledger"]
+        led.cap = ip.inkling_attn_graph_max_graphs      # the dials are live: no reload needed
+        led.min_hits = ip.inkling_attn_graph_min_hits
+        if led.cap <= 0:
+            self._pg_record_decline("cap", "inkling_attn_graph_max_graphs is 0")
+            return None
+        if st["failed"] is not None:
+            self._pg_record_decline("failed",
+                                    f"capture already failed on this layer: {st['failed']}")
+            return None
+        key = (pg_pages_bucket(int(cs_host.max()) + 1), id(params["cache"]))
+        led.note(key)                                   # counted before any admission decision
+        slot = led.hit(key)
+        if slot is None:
+            if not led.eligible(key):
+                return None                             # frequency filter: key still too young
+            if st["margin_wait"]:
+                st["margin_wait"] -= 1                  # a full card stays full; skip the probe
+                return None
+            need = st["pool_bytes"](1, key[0] * PAGE_SIZE, self.num_kv_heads, self.head_dim,
+                                    self.num_q_heads)
+            ok, free, reserve = st["margin_ok"](self.device, need)
+            if not ok:
+                # a capture that cannot fit is a refusal, not an experiment: the estimate is
+                # the pool the graph keeps resident, and the gate asks for a margin over it
+                st["margin_wait"] = _PG_MARGIN_COOLDOWN
+                self._pg_record_decline(
+                    "vram-margin",
+                    f"free {free / 2 ** 20:.0f} MiB < {reserve / 2 ** 20:.0f} MiB "
+                    f"(margin for a {need / 2 ** 20:.0f} MiB estimate at pages{key[0]})")
+                return None
+
+            def pin(src):
+                if isinstance(src, torch.Tensor) and src.device.type == "cpu":
+                    return src.detach().clone().pin_memory()
+                return src
+
+            statics = {name: pin(params.get(name))
+                       for name in ("cache_seqlens", "block_table", "positions", "position_ids")}
+            statics["x"] = torch.zeros_like(x)
+            params_stat = dict(params)
+            for name in ("cache_seqlens", "block_table", "positions", "position_ids"):
+                if statics[name] is not None:
+                    params_stat[name] = statics[name]
+            params_stat["_pg_inner"] = True
+            params_stat.pop("dev_cache", None)
+            slot = {"in": statics, "params": params_stat, "graph": None, "out": None,
+                    "failed": None, "stats": {"capture": 0, "replay": 0, "eager": 0}}
+            evicted = led.admit(key, slot)
+            logger.warning(f"ATTN-GRAPH capture L{self.layer_idx:02d} paged "
+                           f"key=pages{key[0]}/cache{key[1]:x} "
+                           f"hits={led.requests[key]} resident={len(led.resident)} cap={led.cap}"
+                           + (f" evicted=pages{evicted[0]}" if evicted else ""))
+        inn = slot["in"]
+        try:
+            inn["x"].copy_(x)
+            for name, src in (("cache_seqlens", cs_host),
+                              ("block_table", params.get("block_table")),
+                              ("positions", params.get("positions")),
+                              ("position_ids", params.get("position_ids"))):
+                if isinstance(inn[name], torch.Tensor) and isinstance(src, torch.Tensor):
+                    n = min(inn[name].numel(), src.numel())
+                    inn[name].view(-1)[:n].copy_(src.reshape(-1)[:n])
+        except RuntimeError as err:
+            self._pg_record_decline("shape-drift", f"static refill rejected the round: {err}")
+            return None
+        ps = slot["params"]
+        ps.pop("dev_cache", None)
+        out = self._pg_round(slot, key, lambda p: self.decode_flash_attn(inn["x"], 1, 1, p), ps)
+        st["visits"] += 1
+        if st["visits"] >= _PG_LOG_EVERY:
+            st["visits"] = 0
+            logger.warning(self._pg_summary_line())
+        return out
+
+
+    def _pg_summary_line(self):
+        """Engagement evidence for this layer: same ledger tally, markers and fields as the
+        sliding arm's summary line (ATTN-GRAPH summary … resident/cap/min_hits/waiting/captures/
+        replays/eager/evictions/declines/requests), tagged paged."""
+        st = self._pg_state()
+        tal = st["ledger"].tally()
+        declines = "|".join(f"{k}:{v}" for k, v in sorted(tal["declines"].items())) or "-"
+        busy = sorted(tal["requests"].items(), key = lambda kv: (-kv[1], str(kv[0])))[:6]
+        requests = "|".join(f"pages{k[0]}/{k[1]:x}:{n}" for k, n in busy) or "-"
+        line = (f"ATTN-GRAPH summary L{self.layer_idx:02d} paged resident={tal['resident']} "
+                f"cap={tal['cap']} min_hits={tal['min_hits']} waiting={tal['waiting']} "
+                f"captures={tal['captures']} replays={tal['replays']} eager={tal['eager']} "
+                f"evictions={tal['evictions']} declines={declines} requests={requests}")
+        return line if st["failed"] is None else line + f" failed={st['failed']}"
+
+
     def decode_flash_attn(
         self,
         x: torch.Tensor,
@@ -1259,6 +1540,10 @@ class Attention(Module):
                                   host_seqlens = qsa_seqlens_cpu)
             if o is not None:
                 return o
+
+        o = self._graph_paged_decode(x, bsz, seqlen, params)
+        if o is not None:
+            return o
 
         if self.qsa_indexer is not None:
             qsa_q_idx = self.qsa_indexer.update_planes(qsa_layer, x, self.rope, block_table, qsa_seqlens_cpu, params)
