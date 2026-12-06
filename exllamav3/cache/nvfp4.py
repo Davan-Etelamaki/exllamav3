@@ -218,6 +218,10 @@ def _stage_pool(total: int, h: int, half_d: int, device) -> tuple:
             vs_p = torch.zeros_like(ks_p)
             return ks_p, vs_p
         cap = min(max(total, 2 * cap), ceiling) if ceiling is not None else max(total, 2 * cap)
+        # Release the previous pair before allocating the grown one so a resize peaks at
+        # the new size, not at the sum of old plus new.
+        _stage_pools.pop(key, None)
+        del ks_p, vs_p
         ks_p = torch.zeros((cap, PAGE_SIZE, h, half_d * 2), dtype = torch.float16, device = device)
         vs_p = torch.zeros_like(ks_p)
         _stage_pools[key] = (cap, ks_p, vs_p)
