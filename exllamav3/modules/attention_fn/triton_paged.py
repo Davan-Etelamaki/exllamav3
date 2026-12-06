@@ -12,6 +12,12 @@ from .smem import pick_config, shared_bytes, tile_ladder, halving_ladder, device
 from ...util.backend import ROCM, gfx_arch, attn_decode_config
 from ...util.tensor import g_tensor_cache
 
+# L2 residency hint for the decode-path KV/scale loads. "" is Triton's own default (no hint), so the
+# default build emits today's PTX; EXL3_KV_L2_POLICY=evict_last pins the reused prefix in L2, which on
+# AD102 is a ~49.5 MiB persisting window against ~4 MiB per layer of hot KV. The effect is measured on
+# the decode lanes, never assumed: pinning traffic that does not repeat costs L2.
+KV_L2_POLICY = tl.constexpr(os.environ.get("EXL3_KV_L2_POLICY", "").strip())
+
 _HAS_GATHER = hasattr(tl, "gather")
 _QC_HAS_GATHER = tl.constexpr(_HAS_GATHER)
 
@@ -1515,6 +1521,37 @@ def _decode_split_body(
             ml_base = (pid * num_splits + split) * BLOCK_ROWS * 2
             tl.store(partial_ml + ml_base + rows * 2, m)
             tl.store(partial_ml + ml_base + rows * 2 + 1, l)
+
+
+@triton.jit
+def _nvfp4_decode_tile(codes_pool, scales_pool, tok_rows, kv_head, mask_n,
+                       n_kv_heads: tl.constexpr, head_dim: tl.constexpr, HD_PAD: tl.constexpr):
+    """(BLOCK_N, HD_PAD) fp16 tile from the nvfp4 paged cache: one byte per two elements (low
+    nibble = even d), E4M3 scale per 16. Exact f16 mantissa rebuild: m>=2 -> exp bias 14+(m>>1),
+    bit 0 adds 0x200 (mantissa .5); m==1 -> 0x3800 (0.5); m==0 -> 0; sign from bit 3. The
+    3-bit-mantissa x 4-bit-scale product fits f16's 11-bit significand exactly. Same bit assembly as
+    _nvfp4_decode and the cache.nvfp4.nvfp4_dequantize oracle."""
+    BYTES_PER_ROW: tl.constexpr = n_kv_heads * head_dim // 2
+    PAIRS_PER_HEAD: tl.constexpr = head_dim // 2
+    SCALES_PER_ROW: tl.constexpr = n_kv_heads * head_dim // 16
+    SCALE_BLOCKS: tl.constexpr = head_dim // 16
+    PP: tl.constexpr = HD_PAD // 2
+    SS: tl.constexpr = HD_PAD // 16
+    pidx = tl.arange(0, PP)
+    sidx = tl.arange(0, SS)
+    b = tl.load(codes_pool + tok_rows[:, None] * BYTES_PER_ROW + kv_head * PAIRS_PER_HEAD + pidx[None, :],
+                mask=mask_n[:, None] & (pidx < PAIRS_PER_HEAD)[None, :], other=0,
+                eviction_policy=KV_L2_POLICY).to(tl.int32)
+    code = tl.reshape(tl.join(b & 0xF, b >> 4), (b.shape[0], HD_PAD))
+    m = code & 7
+    bits = (((m >> 1) + 14) << 10) | ((m & 1) << 9)
+    bits = tl.where(m == 0, 0, bits ^ ((code >> 3) << 15))
+    v = bits.to(tl.int16).to(tl.float16, bitcast=True)
+    sc = tl.load(scales_pool + tok_rows[:, None] * SCALES_PER_ROW + kv_head * SCALE_BLOCKS + sidx[None, :],
+                 mask=mask_n[:, None] & (sidx < SCALE_BLOCKS)[None, :], other=0.0,
+                 eviction_policy=KV_L2_POLICY).to(tl.float16)
+    scx = tl.reshape(tl.broadcast_to(sc[:, :, None], (sc.shape[0], SS, 16)), (sc.shape[0], HD_PAD))
+    return v * scx
 
 
 # The decode kernels as the graph paths launch them (bc_attn, bc_shared_kv: compiled from an explicit signature,
@@ -4355,3 +4392,118 @@ def fn_nvfp4_paged_decode(args: AttnArgs) -> torch.Tensor | None:
         nvfp4 = True,
         max_kv_len = args.max_kv_len,
     )
+
+
+# ==== NVFP4 cache kernels ====
+
+
+@triton.jit
+def _nvfp4_encode(x, s16):
+    """fp16 values x [..., head_dim] with per-16 fp16 scales s16 -> packed uint8 bytes [head_dim//2].
+    Mirrors cache.nvfp4.nvfp4_quantize bit-for-bit: fp32 math rounded to fp16 at each torch step,
+    boundary compares on the rounded quotients, sign from x < 0."""
+    head_dim: tl.constexpr = x.shape[-1]
+    sg = tl.reshape(tl.broadcast_to(s16[:, None], (head_dim // 16, 16)), (head_dim,))
+    q = (x.to(tl.float32) / tl.where(sg == 0, 1.0, sg).to(tl.float32)).to(tl.float16)
+    a = tl.minimum(tl.abs(q), 6.0)
+    idx = ((a > 0.25).to(tl.uint8) + (a > 0.75).to(tl.uint8) + (a > 1.25).to(tl.uint8) +
+           (a > 1.75).to(tl.uint8) + (a > 2.5).to(tl.uint8) + (a > 3.5).to(tl.uint8) +
+           (a > 5.0).to(tl.uint8))
+    code = idx | ((x < 0).to(tl.uint8) << 3)
+    lo, hi = tl.split(tl.reshape(code, (head_dim // 2, 2)))
+    return (lo | (hi << 4)).to(tl.uint8)
+
+@triton.jit
+def _paged_kv_update_nvfp4_kernel(
+    k, v, k_cache, v_cache, ks_cache, vs_cache,
+    block_table, cache_seqlens,
+    num_pages_per_seq, kv_append_len,
+    n_kv_heads: tl.constexpr, page_size: tl.constexpr, head_dim: tl.constexpr,
+):
+    """Quantize new K/V to NVFP4 (E2M1 + E4M3 scale/16) and append into packed pages.
+    One program per (new token, kv head): full-head amax groups, in-register nibble pack."""
+    pid_t = tl.program_id(0)
+    pid_h = tl.program_id(1)
+    b = pid_t // kv_append_len
+    pos = tl.load(cache_seqlens + b) + (pid_t - b * kv_append_len)
+    phys = tl.load(block_table + b * num_pages_per_seq + pos // page_size)
+    page_off = pos % page_size
+
+    offs = tl.arange(0, head_dim)
+    src_base = ((pid_t * n_kv_heads + pid_h) * head_dim) + offs
+    dst_base = ((phys * page_size + page_off) * n_kv_heads + pid_h)
+    dst_elems = dst_base * (head_dim // 2) + tl.arange(0, head_dim // 2)
+    dst_scales = dst_base * (head_dim // 16) + tl.arange(0, head_dim // 16)
+
+    x = tl.load(k + src_base)                                        # K
+    amax = tl.max(tl.reshape(tl.abs(x), (head_dim // 16, 16)), axis = 1)
+    s16 = tl.minimum((amax.to(tl.float32) / 6.0).to(tl.float16), 448.0)
+    s8 = s16.to(tl.float8e4nv)
+    tl.store(ks_cache + dst_scales, s8)
+    tl.store(k_cache + dst_elems, _nvfp4_encode(x, s8.to(tl.float16)))   # quantize with the *decoded* scale, as nvfp4_quantize does
+
+    x = tl.load(v + src_base)                                        # V
+    amax = tl.max(tl.reshape(tl.abs(x), (head_dim // 16, 16)), axis = 1)
+    s16 = tl.minimum((amax.to(tl.float32) / 6.0).to(tl.float16), 448.0)
+    s8 = s16.to(tl.float8e4nv)
+    tl.store(vs_cache + dst_scales, s8)
+    tl.store(v_cache + dst_elems, _nvfp4_encode(x, s8.to(tl.float16)))
+
+@triton.jit
+def _nvfp4_decode(codes, scale):
+    """int32 code tile x fp16 scale tile -> fp16 value tile.
+
+    Exact f16 bit-assembly of the E2M1 lattice: for magnitude index m = code & 7
+    the positive values {0, .5, 1, 1.5, 2, 3, 4, 6} are f16 patterns
+    ((14+(m>>1))<<10)|((m&1)<<9) for m>=2, with m==1 -> 0x3800 (0.5) and m==0 ->
+    0 handled by two SELs; sign is one XOR. Checked exhaustively over all
+    codes x signs by tests/attention/test_nvfp4_decode.py."""
+    m = codes & 7
+    bits = ((14 + (m >> 1)) << 10) | ((m & 1) << 9)
+    bits = tl.where(m == 1, 0x3800, bits)
+    bits = tl.where(m == 0, 0, bits)
+    bits = bits ^ ((codes >> 3) << 15)
+    return bits.to(tl.int16).to(tl.float16, bitcast = True) * scale
+
+@triton.jit
+def _nvfp4_kt_tile(k4, ks, phys, page_off, mask_n, kv_head,
+                   n_kv_heads: tl.constexpr, page_size: tl.constexpr,
+                   head_dim: tl.constexpr, BLOCK_N: tl.constexpr):
+    """(head_dim, BLOCK_N) fp16 K tile from packed NVFP4 pages."""
+    hd2: tl.constexpr = head_dim // 2
+    hds: tl.constexpr = head_dim // 16
+    tok = phys * page_size + page_off                                    # [BLOCK_N]
+    base = tok * n_kv_heads + kv_head                                    # [BLOCK_N]
+    offs_b = tl.arange(0, hd2)
+    b = tl.load(k4 + base[:, None] * hd2 + offs_b[None, :],
+                mask = mask_n[:, None], other = 0)                       # [BLOCK_N, hd2]
+    lo = (b & 15).to(tl.int32)
+    hi = (b >> 4).to(tl.int32)
+    offs_s = tl.arange(0, hds)
+    s = tl.load(ks + base[:, None] * hds + offs_s[None, :], mask = mask_n[:, None])
+    s = tl.where(mask_n[:, None], s.to(tl.float16), 0.0)                # [BLOCK_N, hds]
+    se = tl.reshape(tl.broadcast_to(s[:, :, None], (BLOCK_N, hds, 8)), (BLOCK_N, hd2))
+    vlo = _nvfp4_decode(lo, se)
+    vhi = _nvfp4_decode(hi, se)
+    v = tl.reshape(tl.interleave(vlo, vhi), (BLOCK_N, head_dim))
+    return tl.trans(v)                                                   # [head_dim, BLOCK_N]
+
+@triton.jit
+def _nvfp4_v_tile(v4, vs, phys, page_off, mask_n, kv_head, dv0,
+                  n_kv_heads: tl.constexpr, page_size: tl.constexpr,
+                  head_dim: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_DV: tl.constexpr):
+    """(BLOCK_N, BLOCK_DV) fp16 V tile; dv0 (even) is the slice base of this program."""
+    bd2: tl.constexpr = BLOCK_DV // 2
+    tok = phys * page_size + page_off                                    # [BLOCK_N]
+    base = tok * n_kv_heads + kv_head                                    # [BLOCK_N]
+    bcol = dv0 // 2 + tl.arange(0, bd2)                                  # even-aligned pairs
+    b = tl.load(v4 + base[:, None] * (head_dim // 2) + bcol[None, :],
+                mask = mask_n[:, None], other = 0)                       # [BLOCK_N, bd2]
+    lo = (b & 15).to(tl.int32)
+    hi = (b >> 4).to(tl.int32)
+    scol = (dv0 // 2 + tl.arange(0, bd2)) // 8                           # block per even elem
+    s = tl.load(vs + base[:, None] * (head_dim // 16) + scol[None, :], mask = mask_n[:, None])
+    s = tl.where(mask_n[:, None], s.to(tl.float16), 0.0)                # [BLOCK_N, bd2]
+    vlo = _nvfp4_decode(lo, s)
+    vhi = _nvfp4_decode(hi, s)
+    return tl.reshape(tl.interleave(vlo, vhi), (BLOCK_N, BLOCK_DV))
