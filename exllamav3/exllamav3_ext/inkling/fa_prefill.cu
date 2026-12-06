@@ -28,7 +28,7 @@
 //     FA_BN-wide tile, 32 keys) and is promoted to the fp32 O accumulators at the tile's end:
 //     p = exp2(s - m) <= 1, so a tile partial is bounded by FA_PV_FP16_KEYS * max|v|, three orders
 //     under fp16's 65504 for a normed V, and the un-normalised growth
-//     (which overflowed at ~63k keys and poisoned every logit — 4cb7529a, dsh-keytile-merge) lives
+//     (which overflowed at ~63k keys and poisoned every logit) lives
 //     only in fp32. The 2x fp16-accumulate HMMA rate is kept.
 //   * K and V tiles stream through a cp.async pipeline (2 stages when the SM affords them, 1 when
 //     it does not), so the global round trip overlaps the mma work instead of riding through

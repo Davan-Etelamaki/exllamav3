@@ -636,6 +636,7 @@ class PageTable:
                         if h in tier:
                             entry = tier.fetch(h, op.page_index, self.access_serial, apply = restore_applied)
                         elif tier.disk_tier is not None and tier.disk_tier.has_page(h):
+                        # On disk only: promote into a slot (waiting for the read) and restore from there
                             # On disk only: start the promotion and restore from its slot. The walk does not
                             # sit on the read: fetch() puts the copy behind it on the stream and the settle
                             # below picks up whatever the disk did not finish in time

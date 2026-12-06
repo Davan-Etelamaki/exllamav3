@@ -52,7 +52,7 @@ Positive controls: planted defects, each a mutation of the shipped source, must 
 exists to catch it; the fence REDs on any survivor. Three of them are defects this kernel was
 actually born with or was reviewed for: a key tile that was never primed, a sink term counted once
 per lane of the row-group, and the fp16 P·V partial left to carry across key tiles (the 65504
-regression 4cb7529a fixed) — the last one on a fixture whose float64 partial crosses 65504 while
+overflow) — the last one on a fixture whose float64 partial crosses 65504 while
 the promoted one-tile partial stays below it, so the trip cannot be anything but the overflow.
 
 Run:  cd <repo> && env -u PYTHONHOME -u PYTHONPATH -u LD_LIBRARY_PATH CUDA_VISIBLE_DEVICES= \
@@ -364,7 +364,7 @@ def pv_peaks(f, bn):
                    fp16: FA_PV_FP16_KEYS = bn = one tile's keys, then promoted to fp32.
       carry_peak — max |the same partial summed across the whole pass with no promotion and no
                    alpha rescale|. This is what a defect that leaves the partial in fp16 across
-                   tiles holds, and the quantity that blew past 65504 at ~63k keys (4cb7529a).
+                   tiles holds, and the quantity that blows past 65504 at ~63k keys.
     """
     h, kvh, d, T, S, ext = f["h"], f["kvh"], f["d"], f["T"], f["S"], f["ext"]
     Q = f["Q"].reshape(h, T, d); K = f["K"].reshape(S, kvh, d); V = f["V"].reshape(S, kvh, d)
@@ -816,7 +816,7 @@ tripped("pre-sm_80 gate deleted (cp.async issued on Pascal)", caught, why)
 
 # The bound itself, planted. fa_prefill.cu:416-419 promotes the fp16 P·V partial to the fp32 O at
 # the end of EVERY key tile, so the partial never covers more than FA_PV_FP16_KEYS = FA_BN = 32
-# keys. The defect that regression was (4cb7529a) is the opposite: leave the partial in fp16 across
+# keys. The regression this guards against is the opposite: leave the partial in fp16 across
 # key tiles. The fixture below is chosen so the two differ by storage precision ONLY — flat scores
 # (q=0, band=0) and a zero sink make every p exactly 1 and every alpha exactly 1 — so a trip here
 # cannot be a masking, band or rescale artefact.
@@ -882,7 +882,7 @@ try:
                f"accumulator's STORAGE PRECISION only — q=0, band=0 and sink=0 make p=1 and alpha=1 "
                f"on every tile, so no mask, band or rescale term can explain the trip: it is the "
                f"overflow.")
-    tripped("fp16 P·V carry across key tiles (the 65504 regression 4cb7529a fixed)", caught, why)
+    tripped("fp16 P·V carry across key tiles (the 65504 overflow)", caught, why)
 finally:
     shutil.rmtree(tmp, ignore_errors = True)
 

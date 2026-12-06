@@ -1,5 +1,5 @@
 # Fence for the padded-tail non-finite clamp in Job.receive_logits
-# (2026-12-02 incident: NonFiniteLogits 1030/201088 at step 0 on the serial/logprobs path,
+# (NonFiniteLogits at step 0 on the serial/logprobs path,
 # all of it in columns past the tokenizer's actual vocabulary that no sampler can pick).
 import torch
 

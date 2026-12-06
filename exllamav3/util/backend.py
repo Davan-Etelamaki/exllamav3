@@ -44,7 +44,7 @@ QKV_SLICE = _env("EXL3_QKV_SLICE", 1, 0) != "0"
 INT8_GEMV_MODE = int(_env("EXL3_INT8_GEMV", 2, 0))
 
 # INT8 tensor-core prefill for mul1 tensors (igemm_had.cu, CUDA sm_80+ only): off on ROCm
-INT8_PREFILL_MODE = int(_env("EXL3_INT8_PREFILL", 1, 0))  # ON per owner rule (never disable performance updates): call-site audit mlp.py:913-914 shows full dtype/shape guards; collapse cause was the PLE rewind (fixed d32a0bb5), not INT8.
+INT8_PREFILL_MODE = int(_env("EXL3_INT8_PREFILL", 1, 0))  # Default ON: call-site guards cover dtype/shape (mlp.py pre-write audit).
 
 # Fused MoE prefill kernel: the RDNA kernel (rocm/quant/exl3_moe_inner_rdna.cuh) pipelines and tiles the
 # rows itself, so it takes experts up to 512 rows and neither the batched reconstruct tier nor the 32 / 64-row

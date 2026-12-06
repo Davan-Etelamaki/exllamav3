@@ -64,7 +64,7 @@ _SEEN: list = []
 
 
 def _witness(fn):
-    """Marks a witness and snapshots CUDA-context + engine-module state when this file's tests begin."""
+    """Snapshots CUDA-context + engine-module state when this file's tests begin."""
     @functools.wraps(fn)
     def wrapped(*args, **kwargs):
         if not _SEEN:
@@ -95,7 +95,7 @@ ALLOWED = {
     # Capture-LEGAL, but their VALUES freeze into the capture - deferred item B.
     "InklingConvs._state_slot": {"tolist": 1},
     "InklingConvs.ring_write": {"tolist": 1, "int": 1},
-    # Re-measured against the union's implementation: ring_read (inkling2_loop.py:790-822) is now
+    # Re-measured against the union's implementation: ring_read is now
     # DEVICE-indexed end to end - ring_geometry supplies idx/kv_valid/cnt on the card, slots.long()
     # stays on the card, and its docstring states "no python scalar reaches an index". The tolist
     # and int this table carried are GONE from the source, so this scope carries no entry: the read
@@ -429,9 +429,9 @@ def test_gather_global_reads_nothing_from_the_device():
 
 
 def test_these_witnesses_leave_the_card_alone():
-    """The boundary: these witnesses run on host memory only and never import the
+    """The boundary: these guards run on host memory only and never import the
     engine package, so the served card gets nothing from this file."""
-    assert _SEEN, "no witness recorded a baseline; this guard judged nothing"
+    assert _SEEN, "no baseline recorded; this guard judged nothing"
     seen_init, seen_packages = _SEEN[0]
     assert torch.cuda.is_initialized() == seen_init, (
         "a witness in this file changed the CUDA-context state; exllamav3/__init__.py:51 does it "
@@ -448,7 +448,7 @@ def _main() -> int:
     import inspect
 
     # Standalone: pytest normally puts the repo root on sys.path (tests/conftest.py); running this
-    # file directly does not. These witnesses need no package import, but keep the path honest for
+    # file directly does not. These guards need no package import, but keep the path honest for
     # anyone who adds one.
     if REPO not in sys.path:
         sys.path.insert(0, REPO)

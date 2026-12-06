@@ -6,10 +6,10 @@ Run standalone (no pytest needed):
 The scan lives inside a Generator method that needs a loaded model, so it cannot be called without
 weights. Instead this test extracts the ACTUAL expression text from fwd_graph.py's
 first_unsafe_module (balanced-paren slice starting at its 'return next(') and executes that text
-against a fake module tree, so the shipped source is what is judged. [GS-TESTDEBT class A: the
-rule moved out of generator.py into fwd_graph.first_unsafe_module -- "one home and one fence"
-(generator.py:2597-2600) -- so the extractor follows the seam; a separate test below pins the
-generator call-site so silent re-inlining also goes RED.]
+against a fake module tree, so the shipped source is what is judged. The
+rule lives in fwd_graph.first_unsafe_module -- "one home and one fence" --
+so the extractor follows the seam; a separate test below pins the
+generator call-site so silent re-inlining also goes RED.
 
 Why a fake tree and the real contract: exllamav3's Module (modules/module.py:14) is an ABC whose
 children sit in a plain list `self.modules` (module.py:44) filled by register_submodule, and whose
@@ -74,10 +74,10 @@ def package_dir() -> str:
 
 
 def extract_predicate(pkg: str) -> str:
-    """[GS-FWG-COLLIDE] Slice the shipped is_unsafe_module definition from fwd_graph.py.
+    """Slice the shipped is_unsafe_module definition from fwd_graph.py.
 
     The union's moegraph arm decomposed the flat scan: first_unsafe_module now delegates to a
-    sibling predicate is_unsafe_module (fwd_graph.py:76-85) for the GPU-subclass exemption, so the
+    sibling predicate is_unsafe_module for the GPU-subclass exemption, so the
     extracted next(...) expression's free names grew from (Module, types) to
     (Module, is_unsafe_module). The pre-union extractor executed only the next(...) text and died
     NameError on the combined tree -- same seam-following rule as the generator.py move this fence

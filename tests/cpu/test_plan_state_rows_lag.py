@@ -12,7 +12,7 @@ the boundary must degrade, not abort:
   (c) positive control      -> the normal in-window path returns the
                                (slot, pos0, cache_pos, n, shift) tuple unchanged,
                                proving the fence below never fired and the
-                               extraction actually executed the method (laws 5, 21).
+                               extraction actually executed the method.
 
 RED on the unpatched tip: (a) raises AssertionError. GREEN on the patched source.
 

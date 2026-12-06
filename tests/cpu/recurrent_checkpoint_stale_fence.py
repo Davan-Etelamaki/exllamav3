@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """Stale-recurrent-checkpoint fence (CPU-only).
 
-Pins the contract that ended the KeyError(6,0) abort storm (observed 2026-11
-00:56, and the same signature at the pre-MTP baseline): a persistent recurrent
+Pinned contract: a persistent recurrent
 checkpoint written against a DIFFERENT recurrent-layer registry is a cache MISS
-(replay from zero), never an aborted request. Arms:
+(replay from zero), never an aborted request (KeyError(6,0) class). Arms:
   [1] short_conv carries CheckpointStale + checkpoint_is_compatible, stash() stamps
       registry_keys on non-TP blobs, and unstash() validates BEFORE touching layers;
   [2] runtime semantics: legacy blob (no fingerprint) raises and leaves layers

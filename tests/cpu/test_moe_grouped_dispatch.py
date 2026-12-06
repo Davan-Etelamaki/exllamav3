@@ -37,7 +37,7 @@ except ImportError:
     pytestmark = []
 
 # Per-dtype bounds for fp32 accumulation over <= top_k contributions of O(10) magnitude.
-# Calibrated 2026-11-25 at SEED: observed max |ref-grouped| across all six cases = 2.861e-06
+# Calibrated at SEED: observed max |ref-grouped| across all six cases = 2.861e-06
 # (printed by main()); the pinned bounds sit ~35x above that, while the positive-control swap
 # disagrees at 2.64e+04 x these bounds — the test is sensitive to a wrong pointer table and
 # insensitive only to fp reassociation.
@@ -51,9 +51,8 @@ SERVED_FILE = os.path.join(
     "exllamav3", "modules", "arch_specific", "inkling2_loop.py")
 
 # Single-line, wrap-proof anchors into the served dispatch (memory law: line-independent markers).
-# Re-derived 2026-12-02 against dsh-stack @ 0cc38400 (FENCE-RED #1, TESTDEBT): the host-round
-# group slicing moved from a local n:m window to start:end group bounds carried in `groups`
-# (device-grouped + fused-swiglu reformulation), so the stale anchor "entries = order_all[n:m]"
+# The host-round group slicing moved from a local n:m window to start:end group bounds carried
+# in `groups` (device-grouped + fused-swiglu reformulation), so the stale anchor "entries = order_all[n:m]"
 # is replaced by its current-truth counterpart. The fence stays 7 markers: selection read,
 # host sort, order upload, token derivation, entry slice, activation, combine — each still
 # must appear verbatim or this test goes RED and the fence must be re-derived, not inherited.

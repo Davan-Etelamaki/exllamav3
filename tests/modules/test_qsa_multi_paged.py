@@ -18,7 +18,7 @@ chain existed) *bit for bit*. Every case also asserts the geometry that made the
 wrong (page-derived stride < T), and that the shape is a real top-k, so the fence goes RED on the
 defect instead of merely passing.
 
-Not asserted here: equality against select_indices_paged_ref. Observed 2026-10-24 in this harness,
+Not asserted here: equality against select_indices_paged_ref. In this harness,
 that comparison flips between two runs of the same case (True, then False, same tensors), because
 the reference reads the cache plane through a different position model than the batched chain; it is
 not a trustworthy gate and is deliberately not used. The batched-vs-per-sequence equality above is

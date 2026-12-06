@@ -64,7 +64,7 @@ def test_derivation_matches_sweep_validated_taps():
     for n, want in VALIDATED.items():
         got = _tapfix_for_pass_count(_Cfg(n), list(NATIVE_TAPS), loop_map(n))
         assert got == want, f"N={n}: derived {got}, sweep-validated {want}"
-        assert len(loop_map(n)) == 12 * n + 12  # map-length law the taps index into
+        assert len(loop_map(n)) == 12 * n + 12  # map-length formula the taps index into
 
 
 def test_extrapolation_beyond_validated_points():

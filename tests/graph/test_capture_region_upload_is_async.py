@@ -1,6 +1,6 @@
 """Capture-time param uploads must be stream-ordered, not blocking.
 
-Every whole-forward CUDA graph capture died on every boot (lane journal, 2026-11-24):
+Every whole-forward CUDA graph capture died on every boot:
 
     File ".../exllamav3/modules/arch_specific/inkling2_loop.py", line 701, in _pos_row
         positions = get_for_device(params, "positions", self.device, None)

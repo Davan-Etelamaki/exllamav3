@@ -652,9 +652,8 @@ namespace {
 
 // Deterministic config for an autotune cache-miss that lands INSIDE a CUDA graph
 // capture. tune() times candidates with cudaStreamSynchronize/cudaEventSynchronize, which is
-// illegal under capture and invalidated whole-forward graphs (observed:
-// cudaErrorStreamCaptureInvalidated at coop_autotune.cu measure_stage sync; the SDFAST W=9 fast
-// round introduced a new mgemm shape whose first occurrence was in-capture). Mirror tune()'s
+// illegal under capture: they invalidate the whole-forward graph with
+// cudaErrorStreamCaptureInvalidated at the measure_stage sync. Mirror tune()'s
 // FIRST expanded candidate for the first base candidate - same enumeration rules, no sync, no
 // events, no thrash buffer, no disk write - and do NOT insert into launch_cache, so a later
 // eager round with the same shape still gets a real tune: eager behavior stays byte-identical.

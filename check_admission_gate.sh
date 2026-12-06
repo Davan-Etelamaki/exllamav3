@@ -18,7 +18,7 @@ trap 'echo "check_admission_gate.sh:${LINENO}: ${BASH_COMMAND}" >&2' ERR
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 TEST="tests/generator/test_admission_gate.py"
 PY="${PY:-/usr/bin/python3}"
-BASE_REF="${BASE_REF:-dsh-nobcast}"
+BASE_REF="${BASE_REF:-1a572759}"
 SCRUB=(env -u PYTHONHOME -u PYTHONPATH -u LD_LIBRARY_PATH CUDA_VISIBLE_DEVICES=)
 WORK="$(mktemp -d)"
 trap 'rm -rf -- "${WORK}"' EXIT
@@ -30,13 +30,13 @@ die() { printf 'FENCE FAIL: %s\n' "$*" >&2; BAD=1; }
 # Run one arm; $1 = output file, rest = extra env assignments (may be empty)
 arm() {
     local out="$1"; shift
-    ( cd "${REPO}" && env "$@" "${SCRUB[@]}" "${PY}" -m pytest --noconftest -q -rf "${TEST}" \
+    ( cd "${REPO}" && env "$@" "${SCRUB[@]}" "${PY}" -m pytest -q -rf "${TEST}" \
         ) >"${out}" 2>&1 || true
 }
 
 collected() {
     local out="${WORK}/collect.txt"
-    ( cd "${REPO}" && "${SCRUB[@]}" "${PY}" -m pytest --noconftest -q --collect-only "${TEST}" \
+    ( cd "${REPO}" && "${SCRUB[@]}" "${PY}" -m pytest -q --collect-only "${TEST}" \
         ) >"${out}" 2>&1 || true
     grep -oE '[0-9]+ tests? collected' "${out}" | grep -oE '^[0-9]+' | head -1
 }

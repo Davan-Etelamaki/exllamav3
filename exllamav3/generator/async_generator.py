@@ -57,14 +57,15 @@ class AsyncGenerator:
                 self.deliver_results(results)
                 _ag_dur = _ag_time.perf_counter() - _ag_t
 
-                # Refusal-storm back-off: when the pass admitted nothing because
+                # Refusal back-off: when the pass admitted nothing because
                 # every VRAM candidate was refused and nothing is active, the next pass has no
-                # forward and no warmup to run — do not burn a full bookkeeping pass (mem_get_info
-                # per candidate, fairness holds, governor) every ~1 ms through the storm. Wait on
-                # the condition instead: enqueue()/close() notify it immediately, and the 0.25 s
+                # forward and no warmup to run — instead of driving a full bookkeeping pass
+                # (mem_get_info per candidate, fairness holds, governor call) roughly
+                # every 1 ms while admissions stay refused, wait on
+                # the condition: enqueue()/close() notify it immediately, and the 0.25 s
                 # cap re-checks admission when memory frees with no new arrival (same pattern as
                 # the idle disk-flush step above). Admitted paths never enter here: any pass with
-                # an active job produced work (equivalence test, policy).
+                # an active job produced work (equivalence test).
                 if not results and self.generator.refused_only_idle():
                     async with self.condition:
                         if self.jobs:
@@ -78,13 +79,12 @@ class AsyncGenerator:
                 # NOTE: sleep(0) re-appends this task to the ready queue. While any
                 # job has work, the loop never blocks in the selector with a positive timeout, so a NEW
                 # incoming HTTP request starves behind one engine round per await (a 2048-row prefill chunk
-                # ~= 0.9 s): a short request arriving mid-prefill waited ~4 s just to reach its handler.
-                # A 1 ms sleep forces a real selector pass every round; new requests are admitted between
+                # ~= 0.9 s). A 1 ms sleep forces a real selector pass every round; new requests are admitted between
                 # chunks. Cost: <=1 ms per round, invisible against ~30 ms decode rounds, 0.1% of a chunk.
                 # EXL3_SCHED_DEC_FILE: optional per-round override of the decay value, read
-                # fresh every round so an A/B harness can flip arms WITHOUT rebooting (kills the
-                # load-plateau confound, GRE21f). Unset (production default) => zero syscalls, byte-
-                # equivalent behavior to the env-only knob. Malformed/missing file => env value.
+                # fresh every round so an A/B harness can flip arms WITHOUT rebooting.
+                # Unset (production default) => zero syscalls, byte-equivalent behavior to
+                # the env-only knob. Malformed/missing file => env value.
                 _ag_eff = _AG_DEC
                 if _AG_FILE:
                     try:

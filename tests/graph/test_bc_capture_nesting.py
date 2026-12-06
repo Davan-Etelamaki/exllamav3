@@ -4,8 +4,7 @@
 The BC decode-attention paths (attn.py bc_attn_step, sliding_attn.py bc_swa_step) each own
 an internal CUDA graph. Entering them while an OUTER stream capture is in flight (whole-forward
 fwd_graph, dflash drafter graph) records a nested capture and the driver aborts the OUTER graph:
-"operation not permitted when stream is capturing" — the terminal class that killed lever-O
-(evidence/2026-12-02-decode150/WJ1/REPORT.md:93). The fix: both steps decline (return None)
+"operation not permitted when stream is capturing". The fix: both steps decline (return None)
 while torch.cuda.is_current_stream_capturing() is true, so the eager fallback — which every
 pre-BC deployment already ran inside those captures — takes the round.
 
@@ -160,5 +159,6 @@ for qual, fn, src, cond_src in extracted:
     unlawful = [w for w in ("synchronize(", ".item(", ".cpu(", "torch.tensor(") if w in text]
     check(f"[3] {qual}: guard is driver-query only", not unlawful, str(unlawful))
 
-print(f"\nRAN {len(fails) and 'FAIL' or 'PASS'}: {3*2+1+2} checks, {len(fails)} failed")
-sys.exit(1 if fails else 0)
+if __name__ == "__main__":
+    print(f"\nRAN {len(fails) and 'FAIL' or 'PASS'}: {3*2+1+2} checks, {len(fails)} failed")
+    sys.exit(1 if fails else 0)

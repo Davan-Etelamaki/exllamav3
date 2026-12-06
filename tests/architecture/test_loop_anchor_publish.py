@@ -1,9 +1,9 @@
 """CPU fence: the loop anchor seam must publish KEY_ANCHOR.
 
-Regression for the T=2 garbage boot (2026-12-04): the anchor seam is created
-with key_slot=KEY_ANCHOR, but the cap forward ignored key_slot, so KEY_ANCHOR
-was never written and the workspace-entry carrier mixed against an unset
-anchor. This fence execs the ACTUAL LoopSeamModule source (no GPU / package
+Regression: the anchor seam is created with key_slot=KEY_ANCHOR, so a cap
+forward that ignores key_slot leaves KEY_ANCHOR unwritten and the
+workspace-entry carrier mixes against an unset anchor.
+This fence execs the ACTUAL LoopSeamModule source (no GPU / package
 import) and proves:
   GREEN  anchor cap publishes KEY_ANCHOR == its input; cap0 preserves it;
          entry reads the anchor (fail-closed on unmounted carrier, no KeyError).

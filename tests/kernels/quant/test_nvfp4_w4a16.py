@@ -15,7 +15,7 @@ same envelope as the PoC numerics gate.
 import sys
 import torch
 
-sys.path.insert(0, "/data/Repos/musicman89/exllamav3")
+sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parents[2]))
 from exllamav3.modules.quant import nvfp4_fmt as fmt          # noqa: E402
 from exllamav3.modules.quant import nvfp4_w4a16 as lane        # noqa: E402
 

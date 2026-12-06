@@ -196,6 +196,7 @@ static QtLaunch qt_launch(int device, int K, int cb, int L)
 }
 
 // For the Python scratch allocation: whether the dense specialization runs for this configuration
+// (byte / bit history layout) and the number of tiles one wave keeps resident
 // (byte / bit history layout), whether the fast packed-history path is selected, and the number of
 // tiles one wave keeps resident
 std::tuple<bool, bool, int64_t> quantize_tiles_scratch(int device, int K, bool mcg, bool mul1, int L)

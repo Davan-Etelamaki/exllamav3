@@ -7,14 +7,14 @@ compile-verified only** — nothing here is wired into the build or the served p
 
 The served python dispatch in `exllamav3/modules/arch_specific/inkling2_loop.py`,
 `Inkling2LoopSparseMoeBlock.forward` — bound by strings, not line numbers (they decay;
-at tip 7c03387b the block is :1225-1251, `sel_cpu = host_values(...)` through
+the block runs `sel_cpu = host_values(...)` through
 `return out.view(b, t, h)`; the coop branch enters at :1211):
 a per-MoE-layer D2H sync (`host_values(...).tolist()`), a python sort + 8-iteration grouping
 loop, and 24 launches per layer through independent per-expert `Linear` modules
 (`experts_g/u/d[e]`, built at :1072-1088 — per-expert qgroups, NOT the stacked `ExpertsCFG`
 containers of `modules/block_sparse_mlp.py`, which belong to a different architecture).
 
-## ABI fence (instant, CPU + lane probe — added 2026-11-25)
+## ABI fence (instant, CPU + lane probe)
 
 `moe_exl3_table.cuh` defines the REAL per-expert reference `MoEExl3Ref` (trellis/suh/svh/mcg/
 mul1 + dims, 64 B — fields taken from the served `LinearEXL3`, exllamav3/modules/quant/exl3.py)
@@ -22,12 +22,11 @@ with expectation literals; `moe_abi_probe.cu` is a PURE-HOST probe (no CUDA runt
 and run on lane; its raw output is the fixture `tests/cpu/moe_abi_probe_output.txt`.
 `tests/cpu/moe_abi_crosscheck.py` pins compiled layout == literals == python ctypes mirror ==
 simulation geometry, checks the arena capacity formula against the compiled values, builds the
-table from exl3-shaped mocks and carries the swap positive control (names the pair). GREEN
-2026-11-25: 9 offsets, 4 geometry ties, 4 capacity points, control flagged exactly (5, 97)
+table from exl3-shaped mocks and carries the swap positive control (names the pair). GREEN: 9 offsets, 4 geometry ties, 4 capacity points, control flagged exactly (5, 97)
 across 24 field comparisons. Regenerate the fixture after any header change:
 `nvcc -arch=compute_89 moe_abi_probe.cu -o moe_abi_probe && ./moe_abi_probe`.
 
-## Integration decision (2026-11-25, supersedes "write our own grouped decode")
+## Integration decision (supersedes "write our own grouped decode")
 
 Reading `exllamav3/exllamav3_ext/quant/exl3_moe_coop.{cuh,cu}` showed the tree ALREADY has the grouped
 decode tier phase 1 needs, in service for stacked-expert architectures:
@@ -38,8 +37,8 @@ decode tier phase 1 needs, in service for stacked-expert architectures:
   with device-side completion counters (ctr_a/ctr_b), run table and ksplit — no stream syncs,
   graph-recordable like the rest of ext.
 - `exl3_moe_coop_launch` reads `sel` (int64) and `rw` (half) as DEVICE arrays — the served
-  Inkling-2 D2H (`host_values(sel_flat, ...)` in `inkling2_loop.py`, anchor-bound;
-  :1225 at tip 7c03387b) exists only because python dispatches, not because
+  Inkling-2 D2H (`host_values(sel_flat, ...)` in `inkling2_loop.py`, anchor-bound)
+  exists only because python dispatches, not because
   the kernel needs host values.
 
 Primary path therefore: `moe_route.cu` (device top-k/renorm, this branch) ->
@@ -49,10 +48,10 @@ entry `moe_route_to_coop_kernel`) ->
 `exl3_moe_coop_launch`. The hand-written `moe_group_gemv.cu` (int4 placeholder stream) is
 DEMOTED to the fallback/measurement comparator for fence 3; it must not serve a real pack.
 
-GATE FOUND WHILE READING, NOW LANDED (wheel-batch coupling RESOLVED 2026-11-25): this
+GATE FOUND WHILE READING, NOW LANDED (wheel-batch coupling RESOLVED): this
 lineage originally lacked the softcap-swiglu coop selector (`MOE_COOP_ACT_SOFTCAP` +
-`up_cap`, landed on `dsh-softcap` `aae2681f`, not in the `d48fe4c1` lineage). `aae2681f` is
-now cherry-picked here as `020ce47c` (clean merge of all seven source files; the lane's test
+`up_cap`). It is
+now cherry-picked in (clean merge of all seven source files; the lane's test
 file `tests/kernels/moe/test_softcap_swiglu_lane.py` never existed in this lineage — branch
 divergence, not a deletion — and was adopted whole with its fence suite). Elementwise fence
 `tests/cpu/moe_softcap_elementwise.py` extracts the `MOE_COOP_ACT_SOFTCAP` return expression
@@ -60,9 +59,9 @@ FROM THE TREE and compares it against the served epilogue (the `inkling2_loop.py
 triplet, bound by `SERVED_ANCHORS` strings — bare line numbers decay with edits) at
 N=2^20 fp32: GREEN, max|delta| 7.6e-06 against an effective bound 9.1e-04; positive control (the classic
 single-cap mistake, `up_cap := gate cap`) breaches at 7.5e+01. No wheel-batch dependency on
-`dsh-softcap` remains for the act selector.
+the softcap branch remains for the act selector.
 
-## Shape (updated after reading exl3.py 2026-11-25)
+## Shape
 
 - `moe_sm89_common.cuh` — served geometry (128 experts, top_k 8, hidden 2304, inter 9216,
   gate cap 4 / up cap 25), the load-time `MoEPtrTable` (exactly 9,216 B per layer — pinned by
@@ -75,7 +74,7 @@ single-cap mistake, `up_cap := gate cap`) breaches at 7.5e+01. No wheel-batch de
   `w/(sum+1e-20)*route_scale` exactly as :1114-1116) and the vLLM-shaped segment build
   (histogram → pad each expert's slice to `BLOCK_M` → one `expert_for_block` id per kernel
   block → scatter; the kernel BRANCHES ON-DEVICE, `fused_moe.py:69-162` shape borrowed from
-  `/data/Repos/musicman89/vllm-src` — reference only, vLLM is not installed and never will be).
+  the vLLM source tree — reference only, vLLM is not installed and never will be).
 - `moe_group_gemv.cu` — persistent grouped GEMV, two capture-safe launches: leg GU computes
   gate+up from one gathered A tile with the fused swiglu-softcap epilogue into an fp16
   `act_scratch` (same rounding point as the served `act.to(torch.half)` before down_proj);
@@ -150,18 +149,17 @@ Division of obligations:
   sufficient — per-step activation addresses must not be baked.
 - Both: the fingerprint refill reads a PINNED int64 staging buffer (one `copy_` per table),
   never `torch.tensor(..., device=...)` — no allocation and no pageable H2D inside a
-  capture step (torch refuses the latter; it is how every capture of this model died,
-  lane journal 2026-11-24 03:34:47).
+  capture step (torch refuses the latter; it is how every capture of this model died).
 - The fence-3 A/B seam is the declared field `config.infer_params.moe_coop_decode` (on by
   default), checked per forward call: one build, both arms, the switch the only readable
-  difference; no env-var procedure (laws 10/16).
+  difference; no env-var procedure.
 
 Verification at this change: python-only — zero compiled files touched, so no nvcc ritual;
 `tests/cpu/moe_coop_plan_fence.py` extended with the bucket-rule arms, refusal-reason arms
 and an AST check that the SERVED module carries the shared rule (parsed, never imported —
 import-initializes-CUDA rule); both planted controls RED as required. FULL FOUR-FENCE GREEN SET
 (plan / rw price / elementwise / dispatch-1, `CUDA_VISIBLE_DEVICES=''`) measured at tip
-`4ce17f72` — the first capture-contract run measured the identical tree content a commit earlier
+the tip — the first capture-contract run measured the identical tree content a commit earlier
 (the commit itself); every number appears in the two commit messages.
 
 ## Verification record
@@ -177,7 +175,7 @@ Corrected builds: fresh compiles from sources extracted with `git show <sha>:<pa
 recorded), one directory PER COMMIT, symbol dump as part of the check — a fence that cannot
 tell whose code it ran is no fence. Protocol: scratch paths are named `<branch>-<sha12>`;
 every compile-verify ends with `cuobjdump --dump-elf-symbols` and the expected kernel-entry
-names in the report. Verified per commit (`56428c48`, `a387ec5b`, `fc7450d4`, `020ce47c`):
+names in the report. Verified per commit:
 route/gemv/adapter/probe all exit 0 with the exact kernel roster of the committed sources;
 the pure-host ABI probe output diffs EMPTY against the committed fixture. Standalone coop-TU
 compiles must pass `--expt-relaxed-constexpr` (from torch `cpp_extension.py`
@@ -200,14 +198,14 @@ instructions — the softcap math is really emitted, not dead-stripped.
 - Runtime behaviour (fence 2 GPU arm, fence 3) waits for the user's wheel window; no
   `setup.py build_ext` locally (a build slot must be arranged).
 
-## Integration TODOs (next commits on this branch, before any wheel ride)
+## Integration status (before any wheel ride)
 
-1. **Act-selector alignment — LANDED** (`aae2681f` cherry-picked as `020ce47c`; elementwise
+1. **Act-selector alignment — LANDED** (elementwise
    fence vs the served act triplet (anchor-bound; line numbers decay) GREEN with single-cap control RED; see Integration
    decision + Verification record above). Python callers that want softcap must set
-   `p.act = MOE_COOP_ACT_SOFTCAP`, `p.act_limit = 4.0`, `p.up_cap = 25.0` — done in TODO 2's
+   `p.act = MOE_COOP_ACT_SOFTCAP`, `p.act_limit = 4.0`, `p.up_cap = 25.0` — done in the coop
    wiring, where the values come from the served module, not literals.
-2. Python wiring for the coop drive — **LANDED 2026-11-25**:
+2. Python wiring for the coop drive — **LANDED**:
    `exllamav3/modules/arch_specific/moe_coop_plan.py` (pure-python plan layer: constants,
    `ctr_len` mirror, eligibility, positional `CALL_ARGS`) + `_coop_decode`/`_coop_state`
    in `inkling2_loop.py` drive `ext.exl3_moe_coop` (already exposed, bindings.cpp:322 —

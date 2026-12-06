@@ -187,8 +187,8 @@ else:
                and helpers["_is_legacy_layer_key"]("model.layers.3.conv") is False)
     print(f"[patched] detector precision ('(6, 0)' yes; encoded/dotted no): {ok_prec}")
     # invalidation rides the reader, not a new field, and the store identity does NOT rotate:
-    # a bump strands the live tier (segments measured 2.4 GB still valid) and re-writes
-    # about the same, which is the drive-wear limit -- so the version stays 2 and the legacy key
+    # a bump strands the live tier and re-writes about the same, which is the drive-wear
+    # limit -- so the version stays 2 and the legacy key
     # shape is recognised at read.
     ok_fmt = ("DISK_CACHE_FORMAT_VERSION = 2" in dc_src
               and "STATE_FORMAT_VERSION" not in dc_src

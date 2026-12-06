@@ -693,8 +693,8 @@ class QSAIndexer(Module):
     # Class-level, VALUE-keyed: the arrays are a pure function of (seqlens values, bsz, seq,
     # compress_ratio) and every QSA layer with the same compress_ratio sees the same values
     # for one token. The generator hands each layer a FRESH CPU tensor per step, so the old
-    # (data_ptr, version) key missed on every layer of every token: 24 pageable H2D copies
-    # per token, 7.1% of live decode samples (profiled under live serving).
+    # (data_ptr, version) key missed on every layer of every token, paying a pageable H2D
+    # copy per layer per token on the decode path.
     _JOB_CACHE: dict = {}
     _JOB_CACHE_CAP = 64
 

@@ -1,4 +1,4 @@
-"""Fence for the disk tier's identity key (laws 12/21/31).
+"""Fence for the disk tier's identity key.
 
 The key must be stable across rebuilds of the same release and must still rotate when the on-disk
 byte layout or the release changes. Folding the wheel's local build tag (its git sha) into the key

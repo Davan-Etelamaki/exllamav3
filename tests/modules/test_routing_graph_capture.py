@@ -1,4 +1,4 @@
-"""_RoutingGraph must survive the disk tier's event waits (prod 2026-11-19).
+"""_RoutingGraph must survive the disk tier's event waits.
 
 Fault: `_RoutingGraph.__init__` captured with torch's DEFAULT capture_error_mode, which is
 cudaStreamCaptureModeGlobal. Under a global capture, EVERY other thread is forbidden from touching
@@ -10,8 +10,8 @@ CUDA events. exllamav3's disk tier writer thread blocks on exactly such an event
   * our own capture was invalidated, so `_rgc[key] = False` stuck and MoE routing silently
     returned to ~8 eager launches per layer per step.
 
-Fix: capture ThreadLocal, the mode exllamav3_ext/graph.cu:63 already uses. Measured on dot26 with
-Launchers/repro_capture_event_sync_2026-11-19.py: global -> CAPTURE=INVALIDATED WAIT=CONFLICT;
+Fix: capture ThreadLocal, the mode exllamav3_ext/graph.cu:63 already uses. Measured with
+repro_capture_event_sync.py: global -> CAPTURE=INVALIDATED WAIT=CONFLICT;
 thread_local -> CAPTURE=ok WAIT=ok; relaxed -> CAPTURE=ok WAIT=ok.
 
 Run standalone (no pytest needed on the GPU host):
@@ -34,7 +34,7 @@ CONSTRUCTIONS = 6
 
 def _require_gpu():
     if not torch.cuda.is_available():
-        print("NO-CUDA: run this on a GPU host (dot26)")
+        print("NO-CUDA: run this on a GPU host")
         raise SystemExit(2)
     torch.cuda.init()
 
@@ -114,7 +114,7 @@ def test_routing_graph_capture_survives_concurrent_event_waits():
           f"racer_conflicts_total={box.get('conflicts', 'n/a')}")
     if not box.get("syncs"):
         raise AssertionError("HARNESS: the racer thread emitted no event waits, so this arm measured "
-                             "nothing -- a zero-emitting check must not read green (law 5)")
+                             "nothing -- a zero-emitting check must not read green")
     assert not failures, ("routing-graph capture died under a concurrent event wait: "
                           + "; ".join(failures))
 

@@ -2,7 +2,7 @@
 
 Goldens come from the ELEMENT FORMAT DEFINITIONS (bit fields enumerated independently here);
 no third-party module, file, or name participates. Runs bare: `python test_nvfp4_spec_golden.py`
-(pytest-compatible names included). Sabotage controls (laws 5/21) prove every equality check
+(pytest-compatible names included). Sabotage controls prove every equality check
 detects a planted error; a check that passes on nothing fails the run.
 """
 from __future__ import annotations

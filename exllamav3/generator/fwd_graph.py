@@ -224,7 +224,7 @@ class ForwardGraphRunner:
             # architecture/dflash.py:135 check_tap_count). Vanilla executes exactly one forward
             # per round so the list holds only this step's taps; the warmup executions below
             # append phantom copies and the count fence FATALs every generation on the inflated
-            # stack (witness: 12 stacked vs 4 declared). Snapshot the mark before
+            # stack (observed 12 stacked vs 4 declared). Snapshot the mark before
             # warmups and trim phantom taps on every path out of this attempt — the same
             # discipline model_ls.py:434-436 applies to failed load-time forwards.
             pk = forward_kwargs.get("params")
@@ -240,7 +240,7 @@ class ForwardGraphRunner:
                     elif len(el) > es_mark:
                         del el[es_mark:]
             try:
-                # [GS] GDN-GRAPH-EXEMPT: the window in which modules must run the capture-safe
+                # GDN-GRAPH-EXEMPT: the window in which modules must run the capture-safe
                 # path (gated_delta_net._capture_forces_eager). It covers the warmups as well as
                 # the capture: the warmups have to exercise the same kernels the graph bakes, or
                 # a cold triton JIT inside the capture pays a host sync and the capture dies.
@@ -253,7 +253,7 @@ class ForwardGraphRunner:
                         forward_fn(**forward_kwargs)
                 torch.cuda.current_stream().wait_stream(s)
                 _trim_warmup_taps()  # was: `if isinstance(es, list)...` — blind to
-                                     # the lazy-created list (ladder ARM1 witness: 12-vs-4 anyway)
+                                     # the lazy-created list, so the trim never ran
                 if on_after_warmup is not None:
                     on_after_warmup()
                 # get_for_device caches per-device copies in params["dev_cache"]: warmup fills

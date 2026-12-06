@@ -187,7 +187,7 @@ class Cache:
                     ls.set_state_dtype(recurrent_dtype)
                 self.recurrent_layers[instance] = ls
 
-        # [GDN-REWIRE] Visit-instance banking plan: metadata over the per-instance state
+        # Visit-instance banking plan: metadata over the per-instance state
         # dicts above (same keys, same construction order). Pure ints; the default eager
         # path does not consult it, so single-pass models are untouched (regression-pinned
         # in tests/loop_rewind). PassAware settlement for looped re-passes consumes it.

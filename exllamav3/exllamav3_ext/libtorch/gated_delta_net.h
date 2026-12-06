@@ -198,7 +198,7 @@ struct BC_GatedDeltaNetSplit
     };
     std::vector<Slot> slots;        // history == false (only seqlen == 1 ever populated)
     std::vector<Slot> slots_hist;   // history == true (kept for layout compat; pool is authoritative)
-    // [GS] histpool: history slots are POOLED per stage_key. Concurrent jobs sharing a
+    // History slots are POOLED per stage_key. Concurrent jobs sharing a
     // (bsz, seqlen) own distinct staging buffers; the single slot discarded its captured
     // graph on every alternation (configure_slot rebuilds Graph). Each distinct stage_key
     // keeps its own slot+graph; LRU cap HIST_POOL. Vendor callers (stage_key==0 + retag via
@@ -252,7 +252,6 @@ struct BC_GatedDeltaNetSplit
     Slot& slot(int bsz, int seqlen, bool history)
     {
         if (!history) return slots[(bsz - 1) * MAX_QLEN + (seqlen - 1)];
-        // [GS] histpool: keyed lookup; miss yields an unconfigured slot (needs_configure -> configure)
         auto& pool = hist_pool[(bsz - 1) * MAX_QLEN + (seqlen - 1)];
         for (auto& e : pool) if (e.key == cur_stage_key) { e.use = ++hist_clock; return e.slot; }
         if ((int) pool.size() >= HIST_POOL)
@@ -322,7 +321,7 @@ struct BC_GatedDeltaNetSplit
         s.stage_key = stage_key;
         if (history)
         {
-            // [GS] histpool: retag the entry so a later needs_configure(old_key) misses and
+            // Retag the entry so a later needs_configure(old_key) misses and
             // reconfigures (vendor semantics), while run_bszN's slot() lookup still hits it.
             auto& pool = hist_pool[(bsz - 1) * MAX_QLEN + (seqlen - 1)];
             for (auto& e : pool) if (e.key == cur_stage_key) { e.key = stage_key; break; }

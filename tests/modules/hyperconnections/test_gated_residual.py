@@ -176,7 +176,7 @@ def test_tiled_tables_match_stored(device):
 
     a = m._tiled_tables()
     b = m._tiled_tables()
-    assert a is b  # memoized per site (64b1a07d)
+    assert a is b  # memoized per site
     Mpad = m.proj_h.shape[0]
     ref_i8 = torch.empty((2, Mpad, 4 * 1024), dtype = torch.int8, device = device)
     ref_sb = torch.empty((Mpad,), dtype = torch.float, device = device)

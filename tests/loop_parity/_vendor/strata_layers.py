@@ -1,5 +1,5 @@
 # Vendored verbatim from github.com/alesha-pro/Strata @ feat/looped-qwen4exp,
-# path vllm_looped_qwen38/vllm_looped_qwen38/layers.py (fetched 2026-12-02 via
+# path vllm_looped_qwen38/vllm_looped_qwen38/layers.py (fetched from
 # raw.githubusercontent). The only edit: rms_match_fp32 import rerouted to the
 # local shim copied from loop_guards.py:33-39. This file IS the oracle: do not
 # "fix" it — the parity tests judge OUR composition against it.

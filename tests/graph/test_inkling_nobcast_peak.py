@@ -81,7 +81,7 @@ class Peak(torch.utils._python_dispatch.TorchDispatchMode):
         name = getattr(func, "_name", str(func))
         # Dispatch reports overload-suffixed names (aten::slice.Tensor, aten::transpose.int), so match on
         # the base op name -- otherwise views are counted as materialisations and both `largest` and the
-        # cumulative total inflate (observed: a hoisted transpose VIEW counted as 256 MiB "allocated").
+        # cumulative total inflate (a hoisted transpose VIEW would count as "allocated").
         base = str(name).split(".")[0]
         for t in self._tensors(out):
             nb = t.numel() * t.element_size()
@@ -138,7 +138,7 @@ def stub(ns, atb=None):
 
 
 def incumbent_body(self, q, k, v, rel_small, sink, q_pos, kv_pos):
-    """The shipped formulation at 2c9530cb, written from the released source rather than imported, so
+    """The shipped formulation, written from the released source rather than imported, so
     the control cannot pass by sharing the fix's code path."""
     h, T, d = q.shape
     S = k.shape[0]
@@ -184,7 +184,7 @@ def main():
     budget = ns["_ATTEND_TILE_BYTES"]
     mode = os.environ.get("INKLING_NOBCAST_TARGET", "source")
     # INKLING_NOBCAST_TARGET=sabotage points the target leg at the broadcast formulation: the run MUST go
-    # RED (policy -- a fence is not trusted until it has been seen to fire).
+    # RED (a fence is not trusted until it has been seen to fire).
     target = incumbent_body if mode == "sabotage" else ns["_attend_one"]
     print(f"[cfg] target={args.source} mode={mode} budget={budget/2**20:.0f}MiB kchunk="
           f"{ns['_ATTEND_K_CHUNK_BYTES']/2**20:.0f}MiB threads={torch.get_num_threads()} "

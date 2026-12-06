@@ -52,8 +52,7 @@ void exl3_l2win_arm(int device, const L2WinShapes& shapes)
     // Re-recording identical shapes must NOT drop the carve: an earlier revision reset carve/carve_tried
     // on every call, so layer 1's carve was erased by layer 2's arm while the caller still read the
     // bytes it had been promised, and every decode round on the card answered
-    // "INKLING-L2WIN DECLINED L## stream window: device carve declined" (observed:
-    // 24 armed lines, 24 declined rounds, zero windows set). A genuine re-arm with different
+    // "INKLING-L2WIN DECLINED L## stream window: device carve declined". A genuine re-arm with different
     // shapes still resets, because that is the case where the old window no longer fits the model.
     if (st.armed && st.shapes.h == shapes.h && st.shapes.kvh == shapes.kvh &&
         st.shapes.d == shapes.d && st.shapes.rel_extent == shapes.rel_extent)

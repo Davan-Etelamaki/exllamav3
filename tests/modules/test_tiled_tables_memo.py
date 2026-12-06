@@ -1,4 +1,4 @@
-"""Fence for GatedResidual._tiled_tables memo (campaign phase 2, 2026-10-24).
+"""Fence for GatedResidual._tiled_tables memo.
 
 _tiled_tables re-quantized the resident fp16 weights into int8 tables on EVERY
 tiled (prefill-domain) call — ~1.9% of live decode samples (profiled). The

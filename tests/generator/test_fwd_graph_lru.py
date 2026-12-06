@@ -50,7 +50,7 @@ def test_replay_hit_returns_clone_and_counts():
 
 
 def test_key_mints_on_state_identity_not_only_geometry():
-    # [GS] GDN-GRAPH-EXEMPT companion check (audit §5 key-pinning): a captured graph bakes the
+    # GDN-GRAPH-EXEMPT companion check (key-pinning): a captured graph bakes the
     # buffers it recorded, so state identity must be IN the key — different state ids can never
     # hit a graph captured against someone else's caches, while identical geometry+state must
     # hit (that hit is what the LRU recency test above rides on). make_key is a pure tuple

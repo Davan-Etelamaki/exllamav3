@@ -20,8 +20,8 @@
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 
-// Served geometry (lane config read 2026-11-25): 128 routed experts, top_k 8, hidden 2304,
-// moe_intermediate 9216. Shared expert count is 0 — the shared-express lane does not exist here.
+// Served geometry: 128 routed experts, top_k 8, hidden 2304,
+// moe_intermediate 9216. Shared expert count is 0 — the shared-expert lane does not exist here.
 #define MOE_NUM_EXPERTS   128
 #define MOE_TOP_K         8
 #define MOE_HIDDEN        2304

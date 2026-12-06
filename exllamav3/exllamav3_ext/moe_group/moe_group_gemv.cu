@@ -11,7 +11,7 @@
 // atomicAdd — accumulation order intentionally free, fence 1 prices the reassociation).
 //
 // sm_89 form: cp.async double-buffered stages, ldmatrix + mma.sync.aligned.m16n8k16; no wgmma,
-// no TMA. Bandwidth-bound at M <= 8*top_k: the win is launch/sync removal, measured in the
+// no TMA. Bandwidth-bound at M <= 8*top_k: the win is launch/sync removal,
 // measured in the bench window (fence 3), never claimed from launch counts.
 //
 // Wire format: the int4+per-(row,qgroup)-scale unpack in moe_sm89_common.cuh::moe_unpack_int4x8

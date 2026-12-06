@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """Elementwise fence: the merged coop SOFTCAP act branch == served inkling2_loop.py epilogue.
 
-TODO-1 gate from the Integration decision: MOE_COOP_ACT_SOFTCAP (cherry-picked as
-020ce47c from dsh-softcap aae2681f) must compute EXACTLY the served epilogue in
-Inkling2LoopSparseMoeBlock.forward — gate tanh-cap line, sigmoid line, up tanh-cap line
-(numbers decay with edits: 1246-1248 at tip 355f7530; the SERVED_ANCHORS strings below
+Gate from the Integration decision: MOE_COOP_ACT_SOFTCAP must compute EXACTLY the served
+epilogue in Inkling2LoopSparseMoeBlock.forward — gate tanh-cap line, sigmoid line, up tanh-cap line
+(numbers decay with edits; the SERVED_ANCHORS strings below
 are the authoritative binding):
     act = tanh(g/cg)*cg * sigmoid(g) * (tanh(u/cu)*cu)
 

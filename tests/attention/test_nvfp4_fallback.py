@@ -16,7 +16,7 @@ import torch
 import torch.nn.functional as F
 from torch.profiler import profile, ProfilerActivity
 
-sys.path.insert(0, "/data/Repos/musicman89/exllamav3")
+sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parents[1]))
 from exllamav3.constants import PAGE_SIZE
 from exllamav3.cache.nvfp4 import CacheLayer_nvfp4, nvfp4_dequantize, nvfp4_quantize
 from exllamav3.cache.fp16 import CacheLayer_fp16

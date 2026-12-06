@@ -52,11 +52,11 @@ class InferParams:
     # + 2·heads·rows·cols·4 B — on the served geometry (kv_heads 8, head_dim 128, heads 24) that is
     # ≈6.5 MB at rows=1/cols=1024, ≈26 MB at rows=1/cols=4096 and ≈210 MB at rows=8/cols=4096, and
     # the 4090 has ONE virtual address space for every layer's pools. Default 1 because that is
-    # what the served card affords — measured under system load (wheel 1.6.7-068309adb59db): the engine holds 23.47/23.59 GiB with ~13 MiB free, cap=4 across ~20 sliding
-    # layers reserved ~2.1 GiB of pools (~27 MB per graph, matching the estimate), and the capture
-    # forward's own 20 MiB fp32 allocation died mid-capture. One graph per layer still captures
-    # captures the shape that matters (the hot single-row bucket at the served context), and it is
-    # the only shape that can pay for its pool. Admission is frequency-filtered (below),
+    # what the served card affords: the engine holds nearly all usable VRAM, and cap=4 reserved
+    # ~2.1 GiB of pools across ~20 sliding layers, enough to fail a mid-capture allocation.
+    # One graph per layer still captures the shape that matters (the hot single-row bucket at
+    # the served context), and it is the only shape that can pay for its pool.
+    # Admission is frequency-filtered (below),
     # LRU-evicted at this cap, and gated by a pre-capture VRAM margin of 2x this estimate
     # (InklingAttention._sliding_capture): a card with no room logs a vram-margin refusal instead
     # of fighting an OOM. 0 disables capture even with the switch on.
@@ -89,8 +89,8 @@ class InferParams:
     # (kvh, grp*tt, cols) by the key block, with mask/exp/max/sum applied IN PLACE on it (no -inf
     # copy, no (S+1) sink concat, no softmax output plane, no fp16 weight copy). Softmax is the
     # sink-seeded online form; the PV accumulation stays fp32 until after /l, because the
-    # un-normalised partial overflows fp16 (65504) at ~63k keys (fixed for the keytile arm by
-    # 4cb7529a). False (default) is the served body, byte-identical; True is numerically equivalent
+    # un-normalised partial overflows fp16 (65504) at ~63k keys. False (default) is the served
+    # body, byte-identical; True is numerically equivalent
     # (<=1e-4 abs), NOT bit-identical — rescaling reorders the exp summation. Checked per call at
     # both attend seams, so both arms run in one process without a reload.
     # tests/cpu/inkling_attn_biasfuse_fence.py pins the equivalence, the band identity, the op/byte
@@ -124,7 +124,7 @@ class InferParams:
     # inkling_attn_biasfuse does. P V accumulates in fp16 only within one key tile (FA_BN = 32 keys,
     # named FA_PV_FP16_KEYS in fa_prefill.cuh) and is then
     # promoted to the fp32 output partial, which is the bound that keeps the fp16-PV overflow
-    # (65504 at ~63k keys, fixed by 4cb7529a) out of the arm. Tile sizes, stage count and shared
+    # (65504 at ~63k keys) out of the arm. Tile sizes, stage count and shared
     # memory are derived from the served shapes and the device's own limits, never a remembered card
     # figure, and any budget the derivation cannot honour prints INKLING-FLASHDECLINE and lets the
     # fused path serve the round — refuse, never crash. False (default) is the served path
@@ -452,12 +452,29 @@ class Config(ABC):
         archs = config_dict["architectures"]
         assert len(archs) == 1, f"Multiple architectures defined in {config_filename}"
         arch = archs[0]
+        # Derived looped-config route (Looped-Qwen4-35B-A3B sidecar release):
+        # loop_config lives in the sidecar ckpt_best.json, NOT in the base
+        # config.json. With the seam toggle armed (EXL3_LOOPED_QWEN=1) and a
+        # loopable Qwen4 config that does not carry loop_config itself, derive
+        # the augmented dict (looped arch string + injected loop_config) and
+        # hand it to the looped config class. Toggle OFF, configs that already
+        # carry loop_config (the X3 contract) and non-loop archs all take the
+        # untouched path below.
+        derived = None
+        if int(os.environ.get("EXL3_LOOPED_QWEN", "0")):
+            from exllamav3.architecture.qwen4_exp_loop import derive_looped_config
+            derived = derive_looped_config(directory, config_dict)
+        if derived is not None:
+            arch = derived["architectures"][0]
         assert arch in architectures, f"Unknown architecture {arch} in {config_filename}"
 
         arch_def = architectures[arch]
         config_class = arch_def["config_class"]
         # config = config_class(directory, arch_override = arch_override, **kwargs)
-        config = config_class(directory, **kwargs)
+        if derived is not None:
+            config = config_class(directory, derived_config=derived, **kwargs)
+        else:
+            config = config_class(directory, **kwargs)
         return config
 
 

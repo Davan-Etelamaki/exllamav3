@@ -196,7 +196,7 @@ def main():
           "stage_np[lo:hi] = cur_lists[k]" in decode and "copy_(st[" in decode)
     check("declared switch gates the tier",
           "self.config.infer_params.moe_coop_decode" in decode)
-    check("pointer tables cached, not rebuilt per decode step (census 2026-11-26)",
+    check("pointer tables cached, not rebuilt per decode step",
           "self._coop_ptrs_cache is None" in decode)
     planted = decode.replace("self._coop_ptrs_cache is None", "True")
     check("POSITIVE CONTROL: planted per-step rebuild caught",
@@ -332,7 +332,7 @@ def main():
     tile_fn = methods["_attend_one_tile"]
     tsrc = ast.unparse(tile_fn)
     early, driver = tsrc.find("if T <= 1:"), tsrc.find("mem_get_info")
-    check("T<=1 early-return precedes any mem_get_info call (census 2026-11-26)",
+    check("T<=1 early-return precedes any mem_get_info call",
           -1 < early < driver and "return T" in tsrc[early:early + 600],
           f"early={early} driver={driver}")
     planted = ast.unparse(_excise_guard(tile_fn))  # AST surgery: a string replace missed
@@ -343,14 +343,14 @@ def main():
 
     print("[13] probe reads TENSORS: LinearEXL3 holds trellis/suh/svh but is not a tensor")
     psrc = ast.unparse(methods["_coop_ptrs_probe"])
-    check("probe dereferences .trellis before data_ptr (AttributeError fix 2026-11-26)",
+    check("probe dereferences .trellis before data_ptr",
           all(f"experts_{t}[0]).trellis.data_ptr()" in psrc for t in "gud"))
     planted = psrc.replace(".trellis.data_ptr()", ".data_ptr()")
     check("POSITIVE CONTROL: probe treating the mixin as a tensor fails",
           planted != psrc and ".trellis.data_ptr()" not in planted)
 
     print("[14] EXECUTED probe on the attribute surface read FROM SERVED SOURCE")
-    # Sections [11]/[13] pass on source shapes; the 98cf64d4 wheel was GREEN on both and died
+    # Sections [11]/[13] pass on source shapes; an earlier wheel was GREEN on both and died
     # in serving with 'LinearEXL3' object has no attribute 'data_ptr', because every fixture in
     # this file happened to expose a data_ptr the served mixin does not have. STANDING RULE:
     # a probe/mechanism arm must execute the REAL served function against an attribute surface

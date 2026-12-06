@@ -10,8 +10,10 @@ serialized; the tiers below express that limit in the allocator's own unit, a
 ~20 MiB granule.
 """
 
-# The CUDA caching allocator's expandable-segment granule. Every figure in this
-# module is counted in granules of this size.
+# The CUDA caching allocator's expandable-segment granule on the deployed
+# card (an allocation can fail at ~2 MiB free because the 20 MiB granule
+# cannot be expanded). Every figure in this module is counted in granules
+# of this size.
 GRANULE_BYTES = 20 * 1024 * 1024
 
 # Headroom demanded on top of a job's tier cost, in granules. Engine default; a
@@ -19,7 +21,7 @@ GRANULE_BYTES = 20 * 1024 * 1024
 DEFAULT_ADMISSION_MARGIN_GRANULES = 8
 
 # Peak cost of ingesting a prompt, in granules, by prompt size:
-# (inclusive token ceiling, cost) for the measured tiers, and the tier above the last
+# (inclusive token ceiling, cost) for the profiled tiers, and the tier above the last
 # ceiling. A prompt of 0 tokens has nothing left to ingest -- it is a decode-only
 # admission (a resumed job) -- and costs nothing.
 PROMPT_COST_TIERS = ((8192, 20), (16384, 41))

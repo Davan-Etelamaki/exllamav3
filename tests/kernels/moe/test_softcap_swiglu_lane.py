@@ -208,7 +208,7 @@ def test_coop_decode_applies_the_softcap():
 
 
 def test_inkling_layer_builds_the_tier_with_the_lane_arguments():
-    """Pins the wiring (commit 23ca4cb6): reverting it, or dropping an argument, fails here."""
+    """Pins the wiring: reverting it, or dropping an argument, fails here."""
     layer = (MODULES / "arch_specific" / "inkling2_loop.py").read_text()
     assert "from ..block_sparse_mlp import BlockSparseMLP" in layer
     ctor = re.search(r"self\.moe = BlockSparseMLP\((.*?)\n        \)", layer, re.S)

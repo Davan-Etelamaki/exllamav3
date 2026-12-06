@@ -1,4 +1,4 @@
-"""[GS-C] Option C fence, CPU-only and package-free: loads fwd_graph with a stubbed
+"""Option C fence, CPU-only and package-free: loads fwd_graph with a stubbed
 torch and runs the bucket-key/LRU/margin logic; checks source markers for the sites whose
 real fences are boot fences (nvfp4 capture arm, generator call site, refused back-off).
 Run against ANY exllamav3 tree: python3 tests/cpu/c_graph_fence_test.py [root]

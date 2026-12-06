@@ -1,4 +1,4 @@
-"""[GS] gdn-fulldiscard16c-completion fence: ConvTailBank.rewind_job boundary unit test.
+"""gdn-fulldiscard16c-completion fence: ConvTailBank.rewind_job boundary unit test.
 
 Runs CPU-only against the INSTALLED compiled exllamav3 (import provides ext.ConvRewindJob);
 the patched method is executed from the committed source file via ast extraction, so this

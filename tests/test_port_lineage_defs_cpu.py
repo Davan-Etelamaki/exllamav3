@@ -237,7 +237,7 @@ def test_tiled_tables_has_no_dead_block_and_no_arg():
 # generator: iterate_draftmodel_mtp_gen must build, chain and return its draft
 # window (the loop body referenced draft_cols/draft_emb/block/target_kv state
 # that nothing defined), and iterate_gen must bind its per-job fast-sync
-# witness names before reading them.
+# local names before reading them.
 
 def test_mtp_draft_loop_runs_and_chains():
     src = _read("generator", "generator.py")
@@ -394,8 +394,8 @@ def test_l2norm_wrapper_applies():
     expect = x / torch.sqrt((x * x).sum(dim=-1, keepdim=True) + 1e-6)
     assert torch.allclose(y, expect, atol=1e-5)
 def test_gated_residual_use_fast_mix_defined():
-    """Call sites in GatedResidual._mix reference self._use_fast_mix; the definition was
-    dropped by the port lineage and crashed the prod boot (AttributeError, 2026-12-04)."""
+    """Call sites in GatedResidual._mix reference self._use_fast_mix; if the definition
+    is missing they raise AttributeError at boot."""
     import ast
     from pathlib import Path
     src = Path(__file__).resolve().parents[1] / "exllamav3" / "modules" / "hyperconnections.py"

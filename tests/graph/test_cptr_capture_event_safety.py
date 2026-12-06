@@ -1,7 +1,6 @@
 """SlicedMultiLinear.c_ptrs must not touch CUDA events inside stream capture.
 
-Witness (artifacts/2026-12-03-queue/dot26_pv9_evidence/graph_on_capture_crash.txt): with
-EXL3_FWD_GRAPH=1 the first steady capture round died at multilinear.py c_ptrs `evt.query()`
+With EXL3_FWD_GRAPH=1 the first steady capture round died at multilinear.py c_ptrs `evt.query()`
 with cudaErrorInvalidValue — cudaEventQuery/cudaEventSynchronize are illegal while a stream is
 capturing — and the whole-forward runner self-disabled for the process, so the graph never
 replayed. The event gate exists to hold a pinned ring slot until its async H2D has landed: a
@@ -13,8 +12,8 @@ No engine import (same discipline as test_capture_region_host_syncs.py): importi
 initializes CUDA on the card the serving engine serves from. These witnesses execute the shipped
 c_ptrs body, extracted from the source with ast, against a torch shim whose cuda namespace is
 instrumented: every Event construction, record, query and synchronize is counted, and every
-tensor is a Fake that records the values copied into it (law 33: verify the write LANDED, don't
-trust the call).
+tensor is a Fake that records the values copied into it: verify the write LANDED, don't
+trust the call.
 
 Arms:
   OFF-path parity control    — capture False: ring rotates, gate queries the slot event, the
@@ -24,7 +23,7 @@ Arms:
                                zero Event constructions, zero query/synchronize calls, ring
                                state untouched, and the pointers land in a fresh dedicated
                                pinned tensor kept alive on the instance.
-  sabotage (law 21)          — the same capture-safety assertions run against the PRE-FIX
+  sabotage                   — the same capture-safety assertions run against the PRE-FIX
                                function body (capture arm excised from the shipped source):
                                they MUST fail, proving the
                                fence detects an illegal event query under capture rather than
@@ -172,7 +171,7 @@ def current_body():
 def sabotaged_body():
     """Rebuild the PRE-FIX body from the shipped source by excising the capture arm —
     the block that returns before the eager ring resumes. Self-contained (no git
-    dependency): the sabotage itself is proven to land, law 21."""
+    dependency): the sabotage itself is proven to land."""
     with open(MODULE) as f:
         source = f.read()
     tree = ast.parse(source)
@@ -313,7 +312,7 @@ def test_capture_defers_event_gate():
 
 
 def test_sabotage_fence_fires():
-    """Law 21: the capture-safety fence must go RED on the pre-fix body."""
+    """The capture-safety fence must go RED on the pre-fix body."""
     cptr = sabotaged_body()  # shipped body with the capture arm excised: no capture guard
     sml = FakeSML()
     _Cuda.capturing = False
@@ -360,7 +359,7 @@ if __name__ == "__main__":
         try:
             t()
             print(f"PASS {t.__name__}")
-        except Exception as e:  # noqa: BLE001 — standalone witness prints the raw failure
+        except Exception as e:  # noqa: BLE001 — standalone runner prints the raw failure
             failed += 1
             print(f"FAIL {t.__name__}: {type(e).__name__}: {e}")
     print(f"{len(tests) - failed}/{len(tests)} arms pass")

@@ -418,8 +418,8 @@ class GTensorCache:
             return torch.empty(shape, dtype = dtype, device = device)
 
     def make_key(self, device, shape, dtype, x):
-        # Tuple key instead of an f-string: building the key string per call measured hot in
-        # profiling; hashing a tuple skips the string build and keeps injectivity unchanged.
+        # Tuple key instead of an f-string: hashing a tuple skips the per-call string build
+        # and keeps injectivity unchanged.
         return (torch.device(device), tuple(shape), dtype, x)
 
     def get(self, device, shape, dtype, x = ""):

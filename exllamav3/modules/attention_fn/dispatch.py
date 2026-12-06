@@ -197,8 +197,7 @@ def attn_dispatch(
             # NVFP4 online-dequant path (short q only): new K/V are quantized (E2M1 + E4M3
             # scale/16) and appended in-kernel by the nvfp4 update kernel; attention reads the
             # packed pages with per-tile online dequant. That dequant repeats per q tile inside
-            # the kernel and measured 2.2-5x the fp16-cache cost at prefill sizes (a config
-            # sweep showed the tile kernel itself is already optimally configured), so
+            # the kernel and costs several times the fp16-cache path at prefill sizes, so
             # prefill-size calls fall through to the staging branch below: one bulk Triton
             # dequant of the used pages into a contiguous fp16 pool, then ordinary fp16 kernels.
             k_cache, v_cache = layer.k, layer.v

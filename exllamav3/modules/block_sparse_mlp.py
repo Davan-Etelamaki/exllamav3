@@ -1395,9 +1395,8 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 planner_route = False
                 A_rt = num_tokens * top_k
                 # cpu_split_first no longer excludes the graph: the prelude is pure-device
-                # routing (same mapping as the eager branch below), and a live py-spy profile
-                # showed the eager argsort+bincount glue at 20% of decode wall
-                # precisely because the CPU-split model failed this gate every layer.
+                # routing (same mapping as the eager branch below); without the graph the
+                # eager argsort+bincount glue dominates decode wall on every layer.
                 # The fused_rows cap protected the KERNEL's per-expert row capacity, not the
                 # graph. Above fused_rows the graph still supplies mapped/sorted/counted
                 # routing (planner_route); the eager CPU tier planner then runs unchanged.

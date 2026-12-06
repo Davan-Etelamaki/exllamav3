@@ -1,7 +1,7 @@
 # Drift fence: every intra-package "from .x import y" inside exllamav3/ must resolve to a
-# module-level name in the target .py file. Regression proven live 2026-12-01 twice: the
-# upstream merge mixed fork-side callers with upstream-side callees (exl3_moe arity, raws
-# 32-35; cache/nvfp4 importing triton_paged._fast_dispatch, raw 39) and each mismatch only
+# module-level name in the target .py file. The
+# upstream merge mixed fork-side callers with upstream-side callees (exl3_moe arity;
+# cache/nvfp4 importing triton_paged._fast_dispatch) and each mismatch only
 # surfaced at boot, one ImportError/TypeError at a time. CPU-only (pure AST).
 # Excludes: the exllamav3.ext subpackage (symbols live in the compiled extension) and
 # star imports (their surface is dynamic).

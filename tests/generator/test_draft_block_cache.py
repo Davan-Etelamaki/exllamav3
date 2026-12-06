@@ -1,5 +1,5 @@
-# Unit fence for the MTP draft block-index cache (Generator._draft_block_table),
-# policy companion to the round-30 audit fix. CPU-only: exercises the assembly/
+# Unit fence for the MTP draft block-index cache (Generator._draft_block_table).
+# CPU-only: exercises the assembly/
 # cache logic directly on a bare instance, no model, no CUDA.
 # Semantics: block_index_tensor columns are PAGE indices (one id per page);
 # a new column is written when kv_position // PAGE_SIZE increases.

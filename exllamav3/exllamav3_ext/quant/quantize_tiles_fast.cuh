@@ -3,8 +3,7 @@
 // Fast dense trellis-quantization specialization for K = 2..4 on the 16x16 tile path
 // (LT = 256), implemented against this repository's kernel layout
 // (quantize_tiles_kernel.cuh / quantize_tiles_optimized.cuh) from the concepts
-// published in exl3-fast-quant (github.com/MiaAI-Lab/exl3-fast-quant, commits
-// 44908009, b57a4d4b; README "What Changed" §1 and quantize_tiles_kernel.cuh#L511-L514).
+// published in exl3-fast-quant (github.com/MiaAI-Lab/exl3-fast-quant).
 // No code was transplanted; the literal reconstruction math is copied verbatim with citation:
 //
 //   prev_edge = (k << (16 - 2 * K)) | (edge >> K)      // exl3-fast-quant quantize_tiles_kernel.cuh#L490
@@ -30,7 +29,7 @@
 #include "quantize_tiles_optimized.cuh"
 
 // Identity marker for build read-back: strings exllamav3_ext*.so | grep EXL3_FAST_QUANT_ID
-#define EXL3_FAST_QUANT_ID "exl3-fast-quant-port/2026-12-03/K2-4"
+#define EXL3_FAST_QUANT_ID "exl3-fast-quant-port/K2-4"
 
 namespace qt_fast
 {

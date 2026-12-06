@@ -1,4 +1,4 @@
-"""[GS-MOEG-ELIG] graph-lane eligibility fence — the rule has one home (fwd_graph) and
+"""Graph-lane eligibility fence — the rule has one home (fwd_graph) and
 this fence. Proven GREEN (UNIT_RC=0) with BOTH directions:
 GPU MoE flips to eligible AND nested GDN/CPU-MoE still flag (positive controls).
 Hierarchy trap it pins down: BlockSparseMLP subclasses BlockSparseMLP_CPU, so tuple-deletion
@@ -78,7 +78,7 @@ if __name__ == "__main__":
 
 # ---- tap-list scenarios: same list primitives run() uses (poison -> trim ->
 # restore). S3 is the sabotage/positive control: WITHOUT the trims the PoC#1
-# witness count (12 stacked vs 4 declared) must reproduce, proving the scenario bites.
+# stacked count (12 stacked vs 4 declared) must reproduce, proving the scenario bites.
 def _round_with_trims(capture_ok = False):
     es = []
     mark = len(es)
@@ -183,9 +183,9 @@ if _cap_attr is not None:
     _torch.cuda.is_current_stream_capturing = _cap_attr
 print("F3_PINSHIM_BRANCHES_GREEN (capture pins+holds+logs one site, eager untouched)")
 
-# ---- [GS][GDN-GRAPH-EXEMPT] capture-exemption matrix ----------------------------------
+# ---- GDN-GRAPH-EXEMPT capture-exemption matrix ----------------------------------
 # Every verdict here compares two evaluations of the SAME shipped rule, and the sabotage run
-# proves the assertions bite (laws 5/21), exactly like the 12-vs-4 S3 control above.
+# proves the assertions bite (positive control), exactly like the 12-vs-4 S3 control above.
 def gdn_matrix(sabotage = ""):
     """Evaluate the shipped eligibility rule over the (knob, forcing) matrix.
 

@@ -1,10 +1,8 @@
 """
 CPU regression for the _NO_BATCH_READBACK module flag.
 
-Incident 2026-12-01: the upstream-merge resolution (b7a355c7, hunk @@ -26,23 +55,12 @@
-of exllamav3/generator/generator.py) kept "ours" for the module-header region and dropped
-the upstream definition line `_NO_BATCH_READBACK = False` (added by 288d0434 as an env-derived
-switch, converted to the plain module default by afd64978), while the batchable read-site
+Regression: an upstream-merge resolution kept "ours" for the module-header region and dropped
+the upstream definition line `_NO_BATCH_READBACK = False`, while the batchable read-site
 inside Generator.iterate_gen survived. Every generation aborted with
 NameError: name '_NO_BATCH_READBACK' is not defined.
 
@@ -25,7 +23,7 @@ import exllamav3.generator.generator as gen_mod
 
 # Wiring tests need no CUDA device: they assert on the module symbol and evaluate the shipped
 # source expression. Without nogpu the repo conftest skips every test on GPU-less machines,
-# which would mask a missing definition (exactly the incident this test guards).
+# which would mask a missing definition (the failure this test guards).
 pytestmark = pytest.mark.nogpu
 
 GEN_SRC = pathlib.Path(__file__).resolve().parents[2] / "exllamav3" / "generator" / "generator.py"

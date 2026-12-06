@@ -3,7 +3,7 @@
 # mirroring modules/transformer.py:153-158) and (2) legacy export_state_layer_instances
 # export IDENTICAL tap sequences for the same pair set, plus the pre-fix RED: the old
 # legacy-only gate exports ZERO taps for the generic contract (the acceptance-collapse
-# mechanism, wheel A witness). Static seam guard keeps forward() wired to the helper.
+# mechanism). Static seam guard keeps forward() wired to the helper.
 import inspect
 import pytest
 

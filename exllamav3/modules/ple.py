@@ -113,7 +113,7 @@ class PLELayerState:
             p = self.conv_state.shape[-1] - num_tokens
             temp = self.conv_state[slot, :, p - self.win : p].clone()
             self.conv_state[slot, :, :self.win].copy_(temp)
-            # [ple-rewind-ring] live window [:ctx]; column ctx+j-1 holds the id evicted
+            # live window [:ctx]; column ctx+j-1 holds the id evicted
             # j steps ago, ring_valid = recorded depth r. Restored[k] = R(n-k) for k<n
             # (EOS beyond r), live[k-n] otherwise; ring rolls with the watermark.
             c = self.ctx

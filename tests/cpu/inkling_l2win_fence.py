@@ -62,8 +62,8 @@ DEVCTX_CUH = QUANT / "exl3_devctx.cuh"
 L2WIN_CU = QUANT / "exl3_l2win.cu"
 L2WIN_CUH = QUANT / "exl3_l2win.cuh"
 
-CEILING = 99 * 1024 * 1024 // 2           # 49.5 MiB, the Xolotl same-card carve
-# The PACK's own numbers, read from /home/user/models/inkling-2-mini-exl3/config.json on 2026-11-27
+CEILING = 99 * 1024 * 1024 // 2           # 49.5 MiB carve ceiling, matching exl3_l2win.cuh
+# The PACK's own numbers, read from its config.json
 # (text_config: num_attention_heads=24, num_key_value_heads=8, head_dim=128) and confirmed by the
 # on-card arm line `shapes=h24/kvh8/d128/rel1024`. The fixture earlier carried kvh=2/d=256, which no
 # served Inkling 2 pack has — sizing checks derive from this dict, so the fix keeps them honest
@@ -234,7 +234,7 @@ try:
 
     # ---- the stream handle the SERVED decode really carries: torch's default stream is handle 0.
     #      Every other scenario passes a fake non-zero handle, so this is the one that could have
-    #      caught the on-card refusal (observed: 24 armed, 24 "missing stream handle …").
+    #      caught the on-card refusal ("missing stream handle …" on every armed layer).
     dres, dcalls, _, _ = run_scenario(binary, "default_stream")
     check("[1af] handle 0 (cudaStreamLegacy, what torch runs decode on) gets its window",
           dres.get("setattr") == "1" and int(dres["stream_rc"]) >= 0

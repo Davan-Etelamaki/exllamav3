@@ -4,7 +4,7 @@
 Pins the four contracts the pilot claims without a GPU, on the served source (never the
 installed wheel):
   [1] INDEX IDENTITY — the device-tensor ring geometry reproduces the base scalar path
-      (f02a7468 ring_read, embedded verbatim) for a swept (positions, seqlen, window, ring,
+      (ring_read, embedded verbatim) for a swept (positions, seqlen, window, ring,
       batch) grid: same gathered K/V, same kv_pos, no stale column left unmasked.
   [2] NUMERICS — the attention output is BIT-IDENTICAL when the row runs at its oracle
       column count (the control arm's exact slice), and within atol 1e-4 when the extent is
@@ -100,7 +100,7 @@ NS_GEOM = run_src(CONSTS + [TOP_FN["ring_geometry"], TOP_FN["attn_extent_bucket"
                             METHODS["InklingConvs"]["ring_read"]], dict(BASE_NS))
 
 # ---------------------------------------------------------------------------
-# [1] the base scalar path, verbatim from f02a7468 (git show), as the oracle
+# [1] the base scalar path, verbatim from the pre-pilot source (git show), as the oracle
 # ---------------------------------------------------------------------------
 BASE_RING_READ = '''
 def base_ring_read(self, params, seqlen):

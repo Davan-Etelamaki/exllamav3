@@ -165,7 +165,7 @@ class CPUPageCache:
             "gated_restores": 0,    # restores ordered onto the stream over a promotion still reading
             "restore_waits": 0,     # of those, the ones settle_restores still had to wait for
         }
-        # [CACHE] witness state: the counter snapshot and the wall clock of the last emitted line
+        # Telemetry state: the counter snapshot and the wall clock of the last emitted line
         self._rs_last = dict(self.metrics)
         self._rs_ts = 0.0
 

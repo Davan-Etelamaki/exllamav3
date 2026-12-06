@@ -1,6 +1,6 @@
 # Contract fence: every ext.exl3_moe(...) call site in block_sparse_mlp.py must
 # match the C++ declaration in exllamav3_ext/quant/exl3_moe.cuh exactly.
-# Regression proven live 2026-12-01: the upstream merge brought the 40-parameter
+# The upstream merge brought the 40-parameter
 # kernel (Ks_* per-expert bitrate triple + bool codebook flags) while the python
 # fused-mode callers still passed 37 args -> TypeError at boot on lane.
 # RED on unpatched source (37 != 40); GREEN on patched. CPU-only (pure AST/text).

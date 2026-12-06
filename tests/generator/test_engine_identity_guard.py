@@ -1,6 +1,6 @@
-# Fence for the disk-tier engine-identity stamp (2026-12-02 cross-wheel
-# poisoning incident: KeyError (6,0) restoring recurrent state written by a different engine
-# build under the same cache key). Every zero-emitting check names its positive control.
+# Fence for the disk-tier engine-identity stamp: recurrent state written by one engine
+# build must not restore under another engine's cache key.
+# Every zero-emitting check names its positive control.
 import os
 
 from exllamav3.generator.disk_cache import engine_build_identity, enforce_engine_identity

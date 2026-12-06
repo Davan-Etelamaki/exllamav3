@@ -50,7 +50,7 @@ from . import gs_witness_f as gs_wf
 #   t4: the final output — structurally required to equal len(visits) (the assert), so it moves +12/pass
 # Validated for N=1..4. For N>=5 the pass-2/pass-3 anchors stay (they exist for every N>=3)
 # and only the final tap tracks the map length: extrapolation beyond the four validated points —
-# heuristic, load-safe by construction, draft quality beyond N=4 unmeasured.
+# heuristic, load-safe by construction.
 
 def _tapfix_for_pass_count(config, ids: list[int], visits: list[int]) -> list[int]:
     """Derive drafter taps for the effective loop pass count when the stored taps belong to another N.

@@ -82,7 +82,7 @@ size_t DevCtx::get_l2win_carve(int device)
     // One user for the carve. The l2win state memoizes a single SetLimit per device and clears that
     // memo when a genuine re-arm changes the shapes; caching a second copy here let layer 2's re-arm
     // zero the live carve while this cache kept answering "carved", so every decode round on the card
-    // declined (observed: 24 armed lines, zero windows). Read from the user.
+    // declined. Read from the user.
     l2win_carve[device] = exl3_l2win_ctx_carve(device);
     return l2win_carve[device];
 }
@@ -218,7 +218,6 @@ void exl3_device_banner(void)
            l2_bytes, persisting_max, policy_window_max, major, minor, smem_optin, regs_per_block);
     // The banner's whole purpose is boot-time grounding in the journal. stdout is fully
     // buffered when the engine runs under systemd (not a tty), so without this flush the
-    // line sat in the C-runtime buffer and NEVER surfaced (measured: INKLING-DEVICEPROP
-    // 0 lines since boot on pid 394346 while the .so provably carries the printf).
+    // line never surfaces in the log.
     fflush(stdout);
 }

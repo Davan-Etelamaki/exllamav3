@@ -1,6 +1,5 @@
 from __future__ import annotations
 import logging
-import os
 import torch
 import os
 from ..model.model import Model
@@ -16,23 +15,19 @@ _REPLAY_OPT = os.environ.get("EXL3_REPLAY_OPT", "0") == "1"
 _REPLAY_HYST = os.environ.get("EXL3_REPLAY_HYST", "0") == "1"
 _SD_FASTSYNC = os.environ.get("EXL3_SD_FASTSYNC", "1") == "1"
 # Optional width gate: when > 0, rounds proposing fewer than this many tokens
-# take the serial path (narrow rounds barely amortize the fast path's one
-# full-device sync). Measured losses at gate ON on the served card; default OFF.
-# The knob is kept for sweeps where per-step time dwarfs sync cost differently.
+# take the serial path; narrow rounds barely amortize the fast path's one
+# full-device sync. Default OFF: ON regressed end-to-end decode on the served
+# card, so the knob stays for sweeps where per-step time dwarfs sync cost.
 _SD_FAST_MINW = int(os.environ.get("EXL3_SD_FAST_MINW", "0"))
 
-# [GS] chunked-verify16: a wide verify round pads every row to the global max width and
-# computes the whole rectangle even though acceptance is a prefix per row (generator.py
-# rectangular pass): a row that rejects at token p still pays the model for columns p+1..W,
-# and non-fired rows pay full width for ≤5 accepted. Such a round instead iterates as
-# sequential sub-rounds of _CHUNK_VERIFY_CAP tokens inside one pass: total tokens per pass
-# are preserved on full accepts (copy-dominated replay), and a rejecting row stops its
-# sub-round loop, forfeiting only the columns that verification would have rejected anyway.
-# A/B benches (paired interleaved): replay16 gave 8-stream +7.0%, the transform path
-# +11.1% (ppa 1.07→1.00, acc 74.6→80.4%). NOT a claim about attention tiers: generic-tier
-# NVFP4 staging is not width-triggered at batch>1 (measured C arm at q_len=16 still hot).
-# Marker: chunked-verify16. Default ON in code; rounds at or below the cap take the
-# single-pass path unchanged.
+# chunked-verify16: a wide verify round pads every row to the global max width and
+# computes the whole rectangle even though acceptance is a prefix per row: a row that
+# rejects at token p still pays the model for columns p+1..W, and non-fired rows pay
+# full width for ≤5 accepted. Such a round instead iterates as sequential sub-rounds
+# of _CHUNK_VERIFY_CAP tokens inside one pass: total tokens per pass are preserved on
+# full accepts (copy-dominated replay), and a rejecting row stops its sub-round loop,
+# forfeiting only the columns that verification would have rejected anyway. Default
+# ON; rounds at or below the cap take the single-pass path unchanged.
 _CHUNK_VERIFY_CAP = 16  # sub-round width: 1 lead token + 15 draft columns
 
 from ..ext import exllamav3_ext as ext
@@ -346,7 +341,7 @@ class Generator:
             from .ngram import NgramCorpus
             self.ngram_corpus = NgramCorpus(ngram_corpus, tokenizer)
         self.ngram_match_min = ngram_match_min
-        # Sparse drafting head + row-ceiling bookkeeping (upstream 47d42fea). The merge kept the iterate()
+        # Sparse drafting head + row-ceiling bookkeeping; the iterate() loop keeps
         # call sites but not these initializers; this constructor takes neither sparse_draft_head nor
         # draft_max_rows yet, so the head stays off and the window untrimmed until those args are wired.
         self.sparse_head = None
@@ -394,9 +389,9 @@ class Generator:
         self.prefill_cooldown_left = 0
         self.prefill_rotation = 0
 
-        # VRAM admission gate (see generator/admission.py): headroom over the measured
-        # prompt-tier peak, in 20 MiB granules, demanded before a job may start ingesting
-        # a prompt. Warn once if the device will not report free memory, then gate open.
+        # VRAM admission gate (see generator/admission.py): headroom over the prompt-tier
+        # peak, in 20 MiB granules, demanded before a job may start ingesting a prompt.
+        # Warn once if the device will not report free memory, then gate open.
         self.admission_margin_granules = max(0, int(DEFAULT_ADMISSION_MARGIN_GRANULES
                                                    if admission_margin_granules is None
                                                    else admission_margin_granules))
@@ -418,7 +413,7 @@ class Generator:
         self.hybrid_rounds = 0
         self.replay_rounds = 0
         self.replay_rejects = 0
-        # [GS] chunked-verify16 witnesses: rounds taken by the chunked path, sub-rounds run,
+        # chunked-verify counters: rounds taken by the chunked path, sub-rounds run,
         # model rows fed and draft tokens accepted across them (policy trace metric)
         self.chunk_rounds = 0
         self.chunk_subrounds = 0
@@ -566,10 +561,9 @@ class Generator:
         if self.dynamic_draft and self.draft_model is not None:
             # bin_width 1.0 (the class default, tuned for unbounded scores) cannot resolve the
             # drafters' probability-scale confidences in (0,1]: every label lands in ONE bin, so
-            # the threshold only ever takes the values 0 (full windows) or +inf (starve) — the
-            # prose-vs-factual oscillation measured under live serving (57 % vs NO-TELEMETRY).
+            # the threshold only ever takes the values 0 (full windows) or +inf (starve).
             # 0.05 gives 20+ bins over the unit interval; sparse bins are still skipped by
-            # min_count, and the deepseek_v4_mtp:369 len-cap path is scale-independent.
+            # min_count, and the deepseek_v4_mtp len-cap path is scale-independent.
             self.draft_calibrator = DraftConfidenceCalibrator(draft_confidence, bin_width = 0.05)
 
         # Sparse drafting head over a frequency-selected vocabulary subset (layer-split mode only)
@@ -900,9 +894,8 @@ class Generator:
 
         # p25 admission hint: the frontend notes every incoming HTTP request here because a
         # request handler can only advance between generator rounds. While a long prefill is
-        # in flight, a 2048-row round (~0.9 s on this class of card) starves the event loop:
-        # a short request arriving mid-prefill waited ~4-5 s just to reach enqueue (measured
-        # live). Shrinking hinted rounds to one page keeps prefill progress but
+        # in flight, a 2048-row round (~0.9 s on this class of card) starves the event loop
+        # for several seconds. Shrinking hinted rounds to one page keeps prefill progress but
         # advances the loop in ~0.1 s steps, so the new request is admitted between chunks.
         live_shrink = 0
         has_room = sum(len(j.sequences) for j in self.active_jobs) < self.max_batch_size
@@ -1272,9 +1265,9 @@ class Generator:
         admission-starved jobs, so the next pass has no forward to run and no warmup to feed.
 
         The async wrapper backs off to its condition wait instead of driving a full
-        bookkeeping pass (mem_get_info per candidate, fairness holds, governor) every ~1 ms
-        through a refusal storm (1475 refusals in 35 min kept the loop hot
-        with zero token progress). Admitted-path behavior is untouched: any pass with an
+        bookkeeping pass (mem_get_info per candidate, fairness holds, governor call)
+        roughly every 1 ms while admissions stay refused. Admitted-path behavior is
+        untouched: any pass with an
         active job or a fresh admission returns False here (equivalence test).
         """
         return (bool(self._pass_refusals) and not self.active_jobs
@@ -1805,9 +1798,9 @@ class Generator:
             print(f" !! recurrent checkpoint at position {position} dropped as stale: {stale}")
             return None
         except KeyError as err:
-            # [MTP-DESYNC] KeyError(6,0) referee-abort family: a stash dict keyed by a
-            # DIFFERENT registry (the "target"/"draft" half missing, or an unstash loop
-            # asking for a layer id the blob never carried). Same contract as a stale
+            # A stash dict keyed by a DIFFERENT registry (the "target"/"draft" half
+            # missing, or an unstash loop asking for a layer id the blob never carried).
+            # Same contract as a stale
             # checkpoint: drop it, free whatever got built, fall back to a fresh-state
             # replay (prefill re-runs the gap) instead of aborting the request.
             print(f" !! recurrent checkpoint at position {position} dropped: stash missing entry {err!r}; replaying from fresh state")
@@ -1870,8 +1863,7 @@ class Generator:
             # stays open while cap > H even through a reject; cap decay is the hazard
             # memory, so a true hazard still walks the width back to H. Without this, a
             # single mid-window reject closes the gate and pure-copy regimes burn 10-20
-            # narrow recovery rounds per divergence point (measured: 142 ok=0 narrow
-            # rounds vs 44 ok=1 in repro2-R32 ingest).
+            # narrow recovery rounds per divergence point.
             if R > H and (getattr(job, "replay_streak", 0) >= self.replay_gate_rounds or
                           (_REPLAY_HYST and _REPLAY_OPT and getattr(job, "replay_cap", 0) > H)):
                 if _REPLAY_OPT:
@@ -2033,7 +2025,7 @@ class Generator:
 
     def _draft_block_table(self, ready, batch_size: int, max_pages_batch: int):
         """
-        [GS] bi-cache: assemble the MTP draft batch block-index table, reusing the previous
+        Bi-cache: assemble the MTP draft batch block-index table, reusing the previous
         assembly when nothing it depends on changed. A sequence's page-table row only changes
         when the sequence crosses a PAGE_SIZE boundary (the allocator writes the new page id
         into block_index_tensor at the crossing index) or its backing tensor is reallocated,
@@ -2062,11 +2054,10 @@ class Generator:
 
 
     def _iterate_gen_chunked(self, results: list, draft_tokens: torch.Tensor):
-        # [GS] chunked-verify16: run a wide verify round (draft width + 1 > _CHUNK_VERIFY_CAP)
+        # chunked-verify16: run a wide verify round (draft width + 1 > _CHUNK_VERIFY_CAP)
         # as sequential sub-rounds of exactly _CHUNK_VERIFY_CAP tokens inside ONE pass, so a
-        # rejecting row stops paying the model for columns verification would only reject
-        # (see the _CHUNK_VERIFY_CAP comment for the measured justification; no attention-tier
-        # claim). Sub-round k feeds
+        # rejecting row stops paying the model for columns verification would only reject.
+        # Sub-round k feeds
         # [lead, draft columns 16k..16k+14]; its last logit row verifies column 16k+15, which is
         # the next sub-round's lead token when accepted (the sub-round boundary is an ordinary
         # draft comparison at position 15, so no separate boundary logic exists). The final
@@ -2207,7 +2198,7 @@ class Generator:
                 if a == b:
                     continue
                 if row_done[j]:
-                    # [GS] chunked-verify16b: full-window rollback (see reject_window)
+                    # chunked-verify16b: full-window rollback (see reject_window)
                     reject_window(job, j, 0, full = True)
                     continue
                 job_logits = batch_logits[a:b, :, :]
@@ -2401,7 +2392,7 @@ class Generator:
                     update_params["recurrent_states"] = [job.recurrent_state.draft for job in drafting]
                     lengths = [0 if id(job) in rewound_jobs or job.recurrent_state is None else n
                                for job, n in zip(drafting, accepted_lengths)]
-                    # [MTP-DESYNC] same reconcile as the single-pass tail: close a lag of at
+                    # MTP desync same reconcile as the single-pass tail: close a lag of at
                     # most one page between the draft state and the cloned round-start
                     # positions before plan_state_rows judges the geometry
                     gap_positions = p_cache_seqlens.tolist()
@@ -2465,7 +2456,7 @@ class Generator:
         if nxt:
             self.model.prefetch_tokens(nxt)
 
-        # Chunked-verify trace witness: first three rounds, then every 256th
+        # Chunked-verify trace: first three rounds, then every 256th
         self._chunk_witness = getattr(self, "_chunk_witness", 0) + 1
         if self._chunk_witness <= 3 or self._chunk_witness % 256 == 0:
             logger.debug(f"[CHUNK16] rounds={self.chunk_rounds} sub_rounds={windows_run} W={W} "
@@ -2495,7 +2486,7 @@ class Generator:
 
     def iterate_gen(self, results: list, draft_tokens: torch.Tensor | None = None):
 
-        # [GS] chunked-verify16: rounds wider than the BC-graph coverage iterate as ≤16-token
+        # chunked-verify16: rounds wider than the BC-graph coverage iterate as ≤16-token
         # sub-rounds in one pass (see _iterate_gen_chunked); multimodal embedding inputs keep
         # the single-pass path (its indexed_embeddings plumbing is not duplicated here).
         if (
@@ -2657,7 +2648,7 @@ class Generator:
             # losing the first captured round.
             self._fwd_unsafe = _fg_scan.first_unsafe_module(self.model.fwd_modules)
             if self._fwd_unsafe is not None and self._fwd_graph.enabled:
-                logger.info(f"[GS] whole-forward graph not eligible: model carries graph-managed "
+                logger.info(f"fwd-graph ph not eligible: model carries graph-managed "
                             f"state ({type(self._fwd_unsafe).__name__}); decode runs eager by design")
         if (fwd_graph.enabled and fwd_graph.disabled_reason is None
                 and ids_staged and not active_embeddings
@@ -2827,7 +2818,7 @@ class Generator:
         # position n gates position n+1, and constrained-decoding masks and sampling past IDs
         # must advance between positions.
         else:
-            draft_cpu = None  # [GS] drafthoist1 (a0a11799): host-staged draft window, set lazily per round
+            draft_cpu = None  #  host-staged draft window, set lazily per round
             W = batch_logits.shape[1]
             # Pass 1 over the batch: every job whose positions are independent (see batchable below) launches
             # its W samplers now, staging the device results in one pinned buffer, (bsz, W); the whole batch
@@ -2888,7 +2879,7 @@ class Generator:
                 job_logits = batch_logits[a:b, :, :]
                 accepted_length = 1
                 rejected = 0
-                # [GS] sd-fast1 / penalty-fast1 (restored from validated 1.6.7 wheel): jobs the
+                # Fast-paths: jobs the
                 # batched pass 1 skips (notably past-ID/penalty jobs, which `batchable` excludes)
                 # are still fast-synced here per job: pre-launch all W samplers with exact
                 # per-position penalty rows (sd_penalty.build_rows, device-side, no sync), pay one
@@ -2926,7 +2917,7 @@ class Generator:
                         sd_fast, sd_pen_need = _ok, _need
                     if not sd_fast and self.sd_fast_diag < 3:
                         self.sd_fast_diag += 1
-                        print("SDFAST off:",
+                        logger.debug("SDFAST off:",
                               "new_tokens", job.new_tokens,
                               "forced", job.forced_ids is not None,
                               "mask", job.device_logit_mask is not None,
@@ -2946,7 +2937,7 @@ class Generator:
                     launched_f = []
                     sd_fast_sid = None
                     if sd_pen_need:
-                        # Exact per-position penalty rows (marker penalty-fast1): row i =
+                        # Exact per-position penalty rows: row i =
                         # committed ++ draft[:i], contiguous prefix views of one device buffer,
                         # byte-identical to the serial path's past_ids at position i for ANY
                         # sustain/decay window. Built from device tensors only: no sync, all ops
@@ -2955,7 +2946,7 @@ class Generator:
                             job.current_device_ids, draft_tokens, j, Wp, self.sd_pen_buf,
                             n_prev = (self.sd_pen_tail[1]
                                       if self.sd_pen_tail is not None and self.sd_pen_tail[0] is job
-                                      else 0)  # penalty-tail1: same job => append-only prefix
+                                      else 0)  # Penalty: same job => append-only prefix
                         )
                         if sd_fast_sid is not None:
                             self.sd_pen_tail = (job, job.current_device_ids.shape[1])
@@ -2979,10 +2970,10 @@ class Generator:
                         draft_cpu = draft_tokens.tolist()
                     self.sd_fast_rounds += 1
                     if self.sd_fast_rounds == 1:
-                        print(f"SDFAST armed: first fast round, W={Wp}"
+                        logger.debug(f"SDFAST armed: first fast round, W={Wp}"
                               + (", exact penalty rows" if sd_pen_need else ""), flush = True)
                     elif self.sd_fast_rounds % 500 == 0:
-                        print(f"SDFAST rounds={self.sd_fast_rounds}", flush = True)
+                        logger.debug(f"SDFAST rounds={self.sd_fast_rounds}", flush = True)
 
                 # Positions within a job are independent when no per-position constraint advances between
                 # them: no active filter (masks are rebuilt per accepted position), no sampling past IDs
@@ -3049,7 +3040,7 @@ class Generator:
                             self._wg_rn = getattr(self, "_wg_rn", 0)
                             if self._wg_rn < 100:
                                 self._wg_rn += 1
-                                print(f"[GS-WITNESS-G] REQ #{self._wg_rn} acc={job.accepted_draft_tokens} "
+                                logger.debug(f"REQ #{self._wg_rn} acc={job.accepted_draft_tokens} "
                                       f"rej={job.rejected_draft_tokens}", flush = True)
                             completed_jobs.append(job)
                             break
@@ -3116,7 +3107,7 @@ class Generator:
                 # Record per-round draft stats. Skip abandoned windows (banned-string rewind);
                 # checkpoint-boundary truncations are rare enough to count as ordinary rejections.
                 if draft_tokens is not None and rejected != -1:
-                    # round-exit witness (logging-only, first 50 rounds/boot): the exact
+                    # round-exit trace (logging-only, first 50 rounds/boot): the exact
                     # ints the comparator saw per position + accept bookkeeping. All values are CPU
                     # lists already staged by the sd_fast path (or the serial capture above), so this
                     # adds no GPU sync. Off-by-N shows as tgt shifting against draft; a comparator bug
@@ -3130,7 +3121,7 @@ class Generator:
                         except Exception:
                             _ais = None
                         _dh = getattr(_dm, "lm_head", None); _th = getattr(self.model, "lm_head", None)
-                        print(f"[GS-WITNESS-G] INIT draft={type(_dm).__name__} attached_is_model={_ais} "
+                        logger.debug(f"INIT draft={type(_dm).__name__} attached_is_model={_ais} "
                               f"draft_head={'None' if _dh is None else type(_dh).__name__ + '@' + hex(id(_dh))} "
                               f"target_head={'None' if _th is None else type(_th).__name__ + '@' + hex(id(_th))} "
                               f"shared={_dh is _th and _dh is not None}", flush = True)
@@ -3145,7 +3136,7 @@ class Generator:
                             _dg = [d for d, _ in _sp]; _tg = [t for _, t in _sp]
                             _eg = [int(d == t) for d, t in _sp]
                         _lg = int(job.current_device_ids.shape[1]) if job.current_device_ids is not None else -1
-                        print(f"[GS-WITNESS-G] R #{self._wg_n} fast={sd_fast} j={j} W={_Wg} "
+                        logger.debug(f"R #{self._wg_n} fast={sd_fast} j={j} W={_Wg} "
                               f"acc={accepted_length - 1} prop={_Wg - 1} len={_lg} "
                               f"draft={_dg} tgt={_tg} eq={_eg}", flush = True)
                     pend = getattr(job, "_replay_pending", None)
@@ -3186,11 +3177,11 @@ class Generator:
                         rc = getattr(self, "recurrent_cache", None)
                         if rc is not None and pt % 512 == 0 and \
                                 time.monotonic() - getattr(self, "_pool_print_ts", 0.0) >= 60.0:
-                            # [POOL] witness: the eviction-graceful claim for
+                            # [POOL] telemetry: the eviction-graceful claim for
                             # widened replay on recurrent models rests on these counters;
                             # silent metrics are unfalsifiable. Every 512 recorded rounds,
                             # floored at 60 s wall-clock: a bare count divisor ties this
-                            # line's rate to engine speed (user log-rate policy-10-16).
+                            # line's rate to engine speed .
                             self._pool_print_ts = time.monotonic()
                             m = rc.metrics
                             print(f"[POOL] stashed={len(rc)} size={rc.current_size / 2**30:.2f}GiB "
@@ -3267,7 +3258,7 @@ class Generator:
                 update_params["recurrent_states"] = [job.recurrent_state.draft for job in drafting]
                 lengths = [0 if id(job) in rewound_jobs or job.recurrent_state is None else n
                            for job, n in zip(drafting, accepted_lengths)]
-                # [MTP-DESYNC] Reconcile lagging draft recurrent states before plan_state_rows:
+                # MTP desync Reconcile lagging draft recurrent states before plan_state_rows:
                 # a rewind or a fresh-state replay can leave the state BEHIND the cloned
                 # round-start cache_seqlens it is about to be planned against. A gap of at most
                 # one page is closed by advancing the position (the gap's ring rows were never
@@ -3455,8 +3446,8 @@ class Generator:
             # VRAM admission budget for this pass, spent as jobs start. Reading free memory
             # once and testing every candidate against it is not enough: two large prefills
             # admitted in the same pass both see the same free figure, then both pay their
-            # peak, which is the cliff this gate closes (measured: n concurrent large
-            # prefills peak at 21.63 + n * 1.55 GiB and bust 23.59 GiB usable at n >= 2).
+            # peak, which is the cliff this gate closes: concurrent large prefills
+            # oversubscribe usable VRAM once two or more run at once.
             free_bytes = self._admission_free_bytes()
 
             skipped_jobs = []
@@ -3493,8 +3484,7 @@ class Generator:
                 # pass stops for it (break, not return: the caller's pass bookkeeping stays reachable).
                 # The old clause returned from the pass on every candidate while skips was never
                 # reset, so one permanently unfittable elder denied service to every later job for
-                # its whole wait (measured: 22-token requests paid 102.5-489.0 s of `queued`
-                # for 0.07 s of compute). After max_skips holds the queue flows again and the aged
+                # its whole wait. After max_skips holds the queue flows again and the aged
                 # counters restart, so fairness and utilization alternate instead of the queue
                 # freezing behind one job.
 

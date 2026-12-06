@@ -1,4 +1,4 @@
-"""CPU fence for the restored dsh-route-wide MoE routing graph (rebase-drop restore).
+"""CPU fence for the restored route-wide MoE routing graph.
 
 Proves, on CPU at the lesson-0048 fence shapes (A_rt 160/260/960/1280/2560/5120):
   1. _RoutingGraph._prelude routing outputs are BYTE-EQUAL to the eager reference
@@ -8,10 +8,10 @@ Proves, on CPU at the lesson-0048 fence shapes (A_rt 160/260/960/1280/2560/5120)
   3. Structural: the admission gate uses _RG_MAX_A (not fused_rows), planner_route
      exists, and _prelude contains NO buffered_interleaved_arange call (the CPU-copy
      that killed CUDA graph capture at every size).
-  4. SABOTAGE ARM (law 21): poisoning token_sorted to order % top_k MUST make the
+  4. SABOTAGE ARM: poisoning token_sorted to order % top_k MUST make the
      equivalence check fail — a fence that cannot go RED is not a fence.
 
-CUDA graph capture itself and the latency win are GPU-only (card validation deferred);
+CUDA graph capture itself and the latency win are GPU-only (boot-pending);
 this fence covers the routing math and the capture-safety precondition.
 """
 import ast
@@ -85,7 +85,7 @@ def test_capture_safe_token_identity():
 
 
 def test_sabotage_poisoned_token_sorted_fails():
-    """Law 21: prove the fence fires. order % top_k is NOT the token index."""
+    """Prove the fence fires: order % top_k is NOT the token index."""
     a_rt = 960
     num_tokens = a_rt // TOP_K
     sel = torch.randint(0, E_GLOBAL, (a_rt,), dtype=torch.int64)

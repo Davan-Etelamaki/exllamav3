@@ -42,7 +42,7 @@ LEGACY_CAP = 4096
 
 
 def legacy_probe(sampler):
-    """Decision logic VERBATIM from 5c64691e generator.py:1995-2011 (window cap 4096)."""
+    """Decision logic VERBATIM from the legacy generator.py SD branch (window cap 4096)."""
     _ok, _kk = True, 0
     for st in getattr(sampler, "steps", ()):
         if not st.reqs_past_ids():
@@ -139,7 +139,7 @@ ROUNDS = [
 
 
 def _drive_serial(initial_committed):
-    """Mirror of the 5c64691e serial SD branch: per-position sampler + .cpu()/.item()."""
+    """Mirror of the serial SD branch: per-position sampler + .cpu()/.item()."""
     committed = list(initial_committed)
     sampler = StubPresFreqSampler(PRES_P, SUSTAIN, DECAY)
     SyncCountTensor.count = 0

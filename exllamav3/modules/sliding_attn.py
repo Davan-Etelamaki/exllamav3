@@ -1132,7 +1132,7 @@ class SlidingAttention(Module):
         configuration is unsupported."""
         # NESTED-CAPTURE GUARD — same class as attn.py bc_attn_step: this step
         # replays its own graph, so it must decline while an outer capture is in flight
-        # (WJ1/REPORT.md:93 abort chain). Eager fallback below is capture-legal.
+        # (same abort class as attn.py). Eager fallback below is capture-legal.
         if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
             return None
         # Separate query, key and value inputs: the first is the query input

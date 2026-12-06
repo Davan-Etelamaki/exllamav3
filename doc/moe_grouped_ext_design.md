@@ -27,8 +27,7 @@ the per-token accumulation sequence are unchanged.
 
 ## Absorption map — measured, not claimed
 
-Same-run gate against the INSTALLED baseline (`/tmp/installed_baseline/inkling2_loop.py`,
-sha1(fe944038617c), fetched from lane): dispatcher ops per executed MoE layer-pass, bar 51.5.
+Same-run gate against the INSTALLED baseline: dispatcher ops per executed MoE layer-pass, bar 51.5.
 
 | arm | ops | note |
 |---|---|---|
@@ -105,7 +104,7 @@ symbols attributed by `cuobjdump --dump-elf-symbols`:
   [B]/[C] seams, [D] default OFF + production values at the launch boundary, [E] ladder,
   [F] planted defects (division, softcap swap, launch-row shift), [G] header-drift vs
   `moe_group_ext.cuh` (constants + positional argument order).
-* Standing quartet re-run on the merged tree (fork/dsh-stack 8882610e1536 included):
+* Standing quartet re-run on the merged tree:
   devdispatch 26/26, expertx 35/35, fusedglue 13/13, coop-plan GREEN, opcensus rc 0.
 
 ## Owed by others at merge

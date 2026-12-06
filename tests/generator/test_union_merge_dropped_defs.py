@@ -1,10 +1,9 @@
 """
-CPU fence for the 2026-12-02 union-merge drop audit.
+CPU fence for definitions dropped by a union merge.
 
-Merge b7a355c776a8 kept "ours"/upstream READ SITES for several local variables while
-dropping their DEFINITION lines (same class as _NO_BATCH_READBACK and draft_cpu, which
-shipped first). Each victim below was proven UNBOUND on the merge tip by a dis/AST scan
-(raw: evidence/2026-12-02-drop-audit/undefined_names_scan.txt + bytecode dumps) and is
+A merge kept "ours"/upstream READ SITES for several local variables while dropping
+their DEFINITION lines (same class as _NO_BATCH_READBACK and draft_cpu, which shipped
+first). Each victim below was proven UNBOUND on the merge tip by a dis/AST scan and is
 restored in generator.py. This fence pins the definitions: if a future merge drops one
 again, this test REDs before a wheel does.
 
@@ -21,8 +20,8 @@ pytestmark = pytest.mark.nogpu
 SRC = pathlib.Path(__file__).resolve().parents[2] / "exllamav3" / "generator" / "generator.py"
 
 REQUIRED_LOCAL = {
-    "iterate_draftmodel_mtp_gen": ["ready", "_async_conf"],   # restored 2026-12-02 drop-audit
-    "iterate_gen": ["seq_kvp", "draft_cpu"],                  # seq_kvp restored; draft_cpu fixed 4296fdb
+    "iterate_draftmodel_mtp_gen": ["ready", "_async_conf"],
+    "iterate_gen": ["seq_kvp", "draft_cpu"],
 }
 
 def _local_names(fn: ast.AST) -> set:
@@ -57,4 +56,4 @@ def test_dropped_definitions_are_restored(funcs, fn_name, var_names):
     for var in var_names:
         assert var in bound, (
             f"{fn_name}: '{var}' is not a local binding — a merge dropped its definition "
-            "again (NameError/UnboundLocalError at runtime; see 2026-12-02 drop audit)")
+            "again (NameError/UnboundLocalError at runtime)")

@@ -309,7 +309,7 @@ def test_full_accept_across_three_subrounds():
     assert oc[0] == exp_seq and oc[1] == exp_kv
     assert oc[2] == exp_state == oc[1] + 1        # state net == committed sequence
     assert (oc[3], oc[4]) == (exp_acc, exp_rej)
-    # chunked path actually ran: every forward width ≤ cap, witnesses nonzero
+    # chunked path actually ran: every forward width ≤ cap, counters nonzero
     assert g_c.chunk_rounds == 1 and g_c.chunk_subrounds == -(-W // (CAP - 1))
     assert g_c.chunk_accepted == W
     assert g_c.chunk_rows_verified == g_c.chunk_subrounds * CAP
@@ -435,7 +435,7 @@ def test_wide_chunked_round_leaves_no_page_drift_for_next_round():
     # page fill == kv_position throughout.
     jobs, g, dt = _world_batch(24, [8, 16], CAP)
     g.iterate_gen([], dt)                                   # wide chunked round
-    assert g.chunk_rounds == 1 and g.chunk_subrounds == 2   # the incident's shape
+    assert g.chunk_rounds == 1 and g.chunk_subrounds == 2   # the regression's shape
     dt2 = torch.tensor([[2500 + i for i in range(8)] for _ in jobs], dtype=torch.int64)
     try:
         g.iterate_gen([], dt2)                              # narrow round: spun here pre-fix

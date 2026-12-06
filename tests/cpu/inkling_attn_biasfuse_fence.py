@@ -24,8 +24,8 @@ mock world — and pins six contracts:
       must fall; the launch count is the fusion's cost side and is bounded, not claimed lower.
   [4] FP32 PV ACCUMULATION — blocked at S = 63,387 with broad attention and positively-biased V,
       the un-normalised online numerator reaches ~1.2e5, above fp16's 65504: both arms stay
-      finite, and the planted fp16-accumulation mutation goes non-finite (the 4cb7529a defect,
-      re-proved against this arm). The single-block fast path is exempt by construction and says
+      finite, and the planted fp16-accumulation mutation goes non-finite. The single-block fast
+      path is exempt by construction and says
       so in the report line.
   [5] SEAMS AND GATE — both attend seams (global forward_attn, sliding _sliding_attend) resolve
       the arm through ip.inkling_attn_biasfuse; the check EXECUTES the extracted assignment
@@ -347,7 +347,7 @@ check("[4] fused finite at S=63387", bool(torch.isfinite(fused).all()),
 check("[4] fused == oracle within tolerance at S=63387 (long-S online equivalence)",
       dev(a_blk, fx, orc) <= TOL, f"maxabs {dev(a_blk, fx, orc):.3e}")
 
-# The CONTROL casts the fp16 CARRY between blocks, which is where the 4cb7529a hazard lives. One
+# The CONTROL casts the fp16 CARRY between blocks, which is where the overflow hazard lives. One
 # block's own partial cannot overflow: with p <= 1 and ~11k live keys it sits near 0.11 x 11k x |v|,
 # far inside fp16. The carry accumulates the whole cache — that is the quantity that crossed
 # 65504 in the field. The substitution is CUT FROM THE PARSED ARM: ast.unparse renders that
@@ -563,7 +563,7 @@ tripped("band index window off by one (clamp(0, ext-1 -> 1, ext)",
 tripped("scaling dropped from q4 (never re-applied to scores)",
         (("q.view(kvh, grp, T, d).float() * self.scaling", "q.view(kvh, grp, T, d).float()"),),
         numerics_trip)
-tripped("fp16 carry across blocks (the 65504 regression 4cb7529a fixed)",
+tripped("fp16 carry across blocks (the 65504 overflow)",
         ((_pv_old, _pv_new),),
         lambda a: not bool(torch.isfinite(a._attend_one_biasfuse(**fx_ov)).all()))
 tripped("rescale dropped (acc * alpha -> acc): only the multi-block path can show it",

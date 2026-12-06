@@ -1,7 +1,7 @@
 """
 End-of-prefill rolling checkpoint must not run the stash copy on the serving thread.
 
-Static trace (2026-12-04): Job.update_rolling_checkpoint called pipeline_flush() and then
+Static trace: Job.update_rolling_checkpoint called pipeline_flush() and then
 recurrent_state.stash() inline, so at the prefill→decode boundary the per-layer GPU→host
 checkpoint copies (multi-MiB at long contexts) serialized on the thread that serves tokens,
 and the premature drain also pushed other jobs' checkpoint stashes onto

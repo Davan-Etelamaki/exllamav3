@@ -92,7 +92,7 @@ def test_memo_skipped_for_normal_input_inside_inference_mode(device):
         pair = s._job_arrays(cs, bsz, seq, device)
         # Value-keyed class cache: safe to keep across the pass boundary, and entries are
         # built under inference_mode(False) so warmup can never poison serving with an
-        # inference tensor (contract updated 2026-10-24 with the _job_arrays value cache).
+        # inference tensor (the _job_arrays value cache contract).
         assert not torch.is_inference(pair[0])
 
     # The serving path then gets normal tensors, which are writable in place.

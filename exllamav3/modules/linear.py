@@ -338,7 +338,7 @@ class Linear(Module):
                         scale = scale_inv = None
                     else:
                         if self._packed_source() and self.transposed_load:
-                            # fp8 with a per-tensor / per-row weight_scale or a block weight_scale_inv
+                        # fp8 with a per-tensor / per-row weight_scale or a block weight_scale_inv (Transformers
                             # (Transformers finegrained fp8, DeepSeek-V3 style): the fp8 bytes stay packed
                             w_raw = self.config.stc.get_tensor(key + ".weight", dev, no_defer = True, arena = False)
                             fmt = packed_fmt(w_raw)

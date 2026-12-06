@@ -117,8 +117,7 @@ _TOUCH_INTERVAL = 60
 # Held at 2 deliberately. The tuple-layer-key fix does NOT change page or checkpoint bytes: rung-4's fused K/V
 # conv prepare and the per-tile attention reordering are both proven bit-identical, and a pre-encoding state
 # blob is detected at read by _is_legacy_layer_key and dropped as a clean miss. A bump here rotates the store
-# directory identity, which was the whole cost of the build-tag incident, so it would strand the live tier
-# (measured: segments 2.4 GB still valid) and re-write about the same again, against the drive-wear
+# directory identity and strands the live tier, doubling the rewrite against the drive-wear
 # limit. Invalidating a key shape at the reader keeps those pages warm.
 # v3: the v1.7.0 upstream rebase changed K/V numerics (default-ON int8 prefill igemm path,
 # fused Hadamard/activation norms, deferred residual fold)
@@ -197,11 +196,8 @@ def cache_fingerprint(caches: list, canonical: list[dict], image_size: int) -> t
     cache tensor: rows, row bytes, dtype, image offset), which does not depend on a tensor-parallel split"""
     parts = {
         # The public release, not the local build tag: the tag is the wheel's git sha, so folding it in
-        # orphans the whole persistent tier on every rebuild. Measured: four wheels
-        # in one day => four fingerprint directories (560ab3f36460a993 4.87 GB, 101315e9d7990c07 1.51 GB,
-        # 98d8282055331c63 56.7 MB, the active 1f3fe6018694d0a9 empty), their manifests identical except
-        # this one field, so a cold-boot lookup could never consult a page and promotions/restores/
-        # gated_restores were pinned at zero for the whole day. Page-byte changes still rotate the key
+        # orphans the whole persistent tier on every rebuild, leaving cold-boot lookups unable to
+        # consult any page written by the previous wheel. Page-byte changes still rotate the key
         # through DISK_CACHE_FORMAT_VERSION (its documented duty, line 114-116), and a different release
         # still rotates it; the writing build is recorded beside the key below for diagnosis.
         "exllamav3": __version__.split("+")[0],

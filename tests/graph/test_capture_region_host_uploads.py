@@ -1,14 +1,15 @@
-"""No pageable host<->device copy inside the inkling2 whole-forward capture region (blocker #3).
+"""No pageable host<->device copy inside the inkling2 whole-forward capture region.
 
-Live witness (lane, wheel 1.6.7+038204d31a713, journal 2026-11-24 03:34:47):
+Reproduced live:
 
     Whole-forward CUDA graph disabled for this process: RuntimeError: Cannot copy between CPU and
     CUDA tensors during CUDA graph capture unless the CPU tensor is pinned. Please use
     tensor.pin_memory() or allocate the tensor with pin_memory=True.
 
 torch raises that eagerly from aten's copy_cpu_to_cuda whenever a stream is capturing and the host
-side of the copy is pageable. It is the third killer of this model's whole-forward graph: #1 was a
-blocking param upload (5004ce2e), #2 was readbacks that synchronized the recording stream (38204d31).
+side of the copy is pageable. It is one of three independent killers of this model's whole-forward
+graph; the others were a blocking param upload and readbacks that synchronized the recording
+stream.
 
 Where it comes from. The captured region is generator.py -> ForwardGraphRunner.run -> model.forward
 for one steady-state decode round. Every module that region runs was scanned (SCAN below) for

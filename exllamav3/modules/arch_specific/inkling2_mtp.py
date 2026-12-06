@@ -306,7 +306,7 @@ class Inkling2MarkovHead(Module):
                     f"[GS-HEAD-GATE] {weight_key}: raw .weight absent while quantized component groups are "
                     f"present ({group_desc}). The Inkling 2 markov head contract is UNQUANTIZED (see the "
                     "Inkling2MarkovHead class doc): assembling an EXL3-quantized rnn_proj/hidden_out is "
-                    "lossy and silently collapses draft acceptance (2026-11-23 pack, 8 days masked). "
+                    "lossy and silently collapses draft acceptance. "
                     "Rebuild the pack with raw unquantized markov_head tensors, or set "
                     "inkling2_mtp.ALLOW_QUANTIZED_MARKOV_HEAD = True to accept this degraded path knowingly."
                 )
@@ -406,6 +406,7 @@ class Inkling2MarkovHead(Module):
         ids[0] = anchor
         state = torch.zeros((bsz, self.rank), dtype = torch.float, device = dev)
         scratch = torch.empty((bsz, 3 * self.rank), dtype = torch.float, device = dev)
+        # The sparse head's input width: zero past this head's
         # When the sparse head is wider than hidden, the walk writes only the first
         # hidden-size columns, so the rest must be zeroed rather than left uninitialized
         make = torch.zeros if sparse_head.k > self.hidden_size else torch.empty

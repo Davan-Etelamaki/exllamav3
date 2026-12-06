@@ -1,11 +1,11 @@
 """
 CPU unit fence for the Inkling2 markov-head pack-compat load.
 
-modules/arch_specific/inkling2_mtp.py loads the drafter head through raw
-markov_head.rnn_proj.weight / markov_head.hidden_out.weight tensors, while some packs
-(Inkling 2 Mini among them) ship those two matrices as exl3 component groups
-({base}.trellis/.suh/.svh/.mul1 + {base}.bias) instead, which fails load with
-"Required tensor markov_head.rnn_proj.weight not found" unless assembled.
+The upstream merge (modules/arch_specific/inkling2_mtp.py) loads the drafter head
+through raw markov_head.rnn_proj.weight / markov_head.hidden_out.weight tensors. The Inkling 2
+Mini pack ships those two matrices as exl3 component groups
+({base}.trellis/.suh/.svh/.mul1 + {base}.bias) instead, and the engine died on
+"Required tensor markov_head.rnn_proj.weight not found".
 
 Layouts exercised here: (1) raw single-weight pack -> upstream path, assembler must not run;
 (2) component pack -> assemble_exl3_weight path through a fake Linear honoring the identity-
@@ -110,7 +110,7 @@ class FakeLinear:
         y = x.float() @ w.T
         b = FakeLinear.BIASES.get(self.key)
         if b is not None and (FakeLinear.BIAS_MODE == "both" or x.shape[0] == 1):
-            # "both" mirrors LinearEXL3's contract; "matvec_only" is the SABOTEUR:
+            # "both" mirrors LinearEXL3's contract; "matvec_only" is the SABOTEUR mode:
             # bias applied only on the b=1 path, absent from batched GEMM
             y = y + b
         return y
@@ -188,7 +188,7 @@ def test_raw_layout_preferred(fake_linear, monkeypatch):
 
 
 def test_component_layout_falls_back_and_matches_poison(fake_linear, hatch):
-    # Components-only pack layout: no raw .weight, components only -> assembled through the fake Linear
+    # Component-only pack layout: no raw .weight, components only -> assembled through the fake Linear
     # (behind the hatch; the gate's own default is fenced at the bottom)
     stc = FakeStc({
         **common_tensors(),
@@ -206,7 +206,7 @@ def test_component_layout_falls_back_and_matches_poison(fake_linear, hatch):
     assert torch.equal(head.w_out, expected_ho)
     # bias subtraction landed: w_* equals the raw W, NOT W+bias (forward added it, helper removed it)
     assert not torch.allclose(head.w_out, expected_ho + fake_linear.BIASES["markov_head.hidden_out"].unsqueeze(1))
-    # poison positive control (policy/5): planted zeros survive exactly at their slots, nowhere else
+    # poison positive control: planted zeros survive exactly at their slots, nowhere else
     flat = head.w_out.flatten()
     zeros = (flat == 0).nonzero().flatten().tolist()
     assert zeros == [ZERO_HO[0]], f"unexpected zero set {zeros}: uninitialized buffer leaked or poison lost"
@@ -232,7 +232,7 @@ def test_missing_both_layouts_fails_loudly(fake_linear, hatch):
         head.load(torch.device("cpu"))
 
 
-# ---- bias-contract fences ----
+# ---- bias-contract fences -----------------------------------------------------
 
 def _component_stc(bias_keys = True):
     tensors = {"markov_head.markov_w1.weight": torch.zeros(9, RANK)}
@@ -286,16 +286,16 @@ def test_bias_wrong_numel_raises_loudly(fake_linear, hatch):
         head.load(torch.device("cpu"))
 
 
-# ---- fail-closed unquantized-head contract ----------------
-# Turning a contract violation (quantized markov_head.rnn_proj/hidden_out component groups
-# where the upstream head stays raw/unquantized) into silent tolerance masks zero draft
-# acceptance; the components-only pack above shipped
-# exactly that and 0% draft acceptance was masked for 8 days. These arms fence the refusal, the
+# ---- fail-closed unquantized-head contract --------------------------------------
+# A contract violation (quantized markov_head.rnn_proj/hidden_out component groups
+# where the upstream head stays raw/unquantized) must not be silently tolerated:
+# a component-only pack shipped exactly that and masked 0% draft acceptance.
+# These arms fence the refusal, the
 # clean raw path and the named escape hatch. NONE of them may take the `hatch` fixture except the
 # escape-hatch arm itself.
 
 def test_gate_RED_quantized_only_raises_by_default(fake_linear, capsys):
-    # SABOTEUR/RED arm: a components-only pack (no raw .weight, component groups only)
+    # SABOTEUR/RED arm: a component-only pack (no raw .weight, component groups only)
     # must RAISE with the DEFAULT constant, before any assembly machinery runs.
     assert mtp.ALLOW_QUANTIZED_MARKOV_HEAD is False, "gate default flipped in this process"
     head = make_head(_component_stc())

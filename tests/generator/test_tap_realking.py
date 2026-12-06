@@ -1,9 +1,9 @@
-#/ wheel E fence. Wheel D's fence drove the pure helper only; this one
+#/ This fence drives the pure-helper fence one level up: it
 # drives the ACTUAL InklingLayer.forward (the production gate + export seam execute) and the
 # actual dflash.check_tap_count boundary, and asserts EXPORT COUNT == len(declared layers) + norm
 # for each verifier contract separately: legacy export_state_layer_instances, generic
 # export_state_layers pair form, and generic int@instance-0 form. Sabotage arms live in
-# test_wheelE_sabotage_raware.sh (RED -> restore -> GREEN).
+# the companion sabotage script (RED -> restore -> GREEN).
 import inspect
 import types
 
@@ -130,7 +130,7 @@ def test_guard_passes_on_exact_count():
 
 
 def test_guard_fires_with_names_on_short_stack():
-    # The wheel-B state: only the norm tap fired -> 1 stacked tap against a 4-tap contract
+    # The regression state: only the norm tap fired -> 1 stacked tap against a 4-tap contract
     with pytest.raises(RuntimeError, match=r"\[GS-TAPGUARD\].*stacked 1 .*declared 4"):
         check_tap_count(_fake_drafter(PAIRS, True), _taps(1))
 

@@ -1,7 +1,7 @@
 """Whole-forward graph: the replay signature must carry the round geometry, and a failed capture
 must degrade once and loudly, with the frame.
 
-Failure mode this fence locks out (captured log excerpt):
+The failure this fence reproduces logs as:
 
     Whole-forward CUDA graph disabled for this process: RuntimeError: The expanded size of the
     tensor (881) must match the existing size (256) at non-singleton dimension 0.
@@ -67,7 +67,7 @@ def test_a_failed_capture_degrades_once_and_logs_the_frame(caplog):
 
 def test_debug_mode_raises_once_then_degrades(monkeypatch):
     # EXL3_FWD_GRAPH_DEBUG must buy the frame without turning every later round into a fresh
-    # capture attempt: the retry storm OOMs prefill.
+    # capture attempt: a retry storm OOMs prefill.
     monkeypatch.setenv("EXL3_FWD_GRAPH_DEBUG", "1")
     calls = {"n": 0}
 

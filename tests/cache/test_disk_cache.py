@@ -91,6 +91,7 @@ def test_prefetch_promotes_asynchronously_and_fetch_orders_the_restore(device, t
     tier2, disk2, tensor2 = build(8, device, tmp_path)
     disk2.prefetch([phash(t) for t in range(1, 6)], serial = 1)
     # Entries exist from the moment the read is queued, pending or not; the prefetch stops at its in-flight
+    # bound and the allocation promotes the rest itself
     # bound and the allocation starts the promotion itself for the rest
     queued = sum(phash(t) in tier2 for t in range(1, 6))
     assert 2 <= queued <= 5
@@ -888,6 +889,7 @@ def test_root_budget_reclaims_least_recently_used_pages_of_a_live_sibling(device
     tier_b.store(page(12, 12 % NUM_PAGES), serial = 12)
     disk_b.flush()
     assert disk_b.has_page(phash(12))
+    # A lost its tail, never its root; the files and the index rows went together
     # A lost its tail, never its root; record and index row went together: the taken page cannot be read
     # anymore (the freed record answers as a miss), the root's page reads back
     assert disk_a.read_page_into(phash(1), None) is not None

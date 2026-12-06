@@ -143,9 +143,9 @@ class SlicedMultiLinear:
     def c_ptrs(self, outputs: list[torch.Tensor]) -> torch.Tensor:
         """Per-slice output pointers: outputs[i] is linear i's contiguous (rows, out_features) output"""
         assert len(outputs) == self.num_src
-        # [GS] memoize on the pointer tuple: the caching allocator reuses the same blocks
+        # Memoize on the pointer tuple: the caching allocator reuses the same blocks
         # for same-size decode allocations, so the table rarely changes; rebuilding it was a
-        # pageable (sync) H2D per call, hot in live py-spy. Table is read-only downstream.
+        # pageable (sync) H2D per call on the decode hot path. Table is read-only downstream.
         key = tuple(o.data_ptr() for o in outputs) + tuple(o.shape[-1] for o in outputs)
         last = getattr(self, "_cptr_last", None)
         if last is not None and last[0] == key:
@@ -155,9 +155,8 @@ class SlicedMultiLinear:
             o = outputs[t]
             assert o.is_contiguous() and o.shape[-1] == self.linears[t].out_features
             ptrs.append(o.data_ptr() + n0 * o.element_size())
-        # Miss path: pinned staging ring + async copy replaces the pageable-sync H2D that
-        # a live py-spy profile showed holding 5.8% of decode samples -- the memo
-        # misses nearly every token because output blocks churn. The GPU table is a FRESH
+        # Miss path: pinned staging ring + async copy replaces the pageable-sync H2D;
+        # the memo misses nearly every token because output blocks churn. The GPU table is a FRESH
         # tensor per miss (callers like attn.prealloc_qkv_cptrs_1 hold tables across steps;
         # a rotating GPU buffer would corrupt them). Pinned-slot reuse is gated on a
         # recorded event so a slot is never rewritten while its copy is in flight.
@@ -171,8 +170,8 @@ class SlicedMultiLinear:
             self._cptr_slot = 0
         if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
             # Capture arm: cudaEventQuery/cudaEventSynchronize are illegal inside stream capture
-            # (witness: first steady capture round died at evt.query() here with
-            # cudaErrorInvalidValue and the runner self-disabled process-wide). The event gate
+            # (cudaErrorInvalidValue inside capture self-disables the graph runner process-wide).
+            # The event gate
             # exists to hold a ring slot until its async H2D has landed — a REFRESH decision that
             # belongs outside capture. Inside capture the graph bakes the CURRENT pointers, so
             # write them to a dedicated pinned source (never ring reuse: an in-flight ring copy

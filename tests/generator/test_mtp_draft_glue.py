@@ -1,4 +1,4 @@
-"""Fence for the iterate_draftmodel_mtp_gen glue cut (campaign phase 2, 2026-10-24).
+"""Fence for the iterate_draftmodel_mtp_gen glue cut.
 
 A live profile showed 3.48% self-time in the MTP draft loop: three scans of
 active_jobs (is_prefill_done() x3 per job per call) and an os.environ.get per
