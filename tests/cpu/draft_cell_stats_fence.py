@@ -31,7 +31,7 @@ _spec.loader.exec_module(dct)
 
 LINE_RE = re.compile(
     r"^\[GS-DCELL-TEL\] rows=\d+ ctx=\d+ W=\d+ rounds=\d+ prop=\d+ acc=\d+ "
-    r"rate=\d+\.\d{3}$")
+    r"rate=\d+\.\d{3}(?: lane=\S+)?$")
 
 fails = []
 
@@ -126,6 +126,26 @@ def test_emitted_line_shape():
         print("  sample " + lines[0])
 
 
+def test_lane_attribution():
+    rec = dct.Rec()
+    rec.record(100, 1, 4, 3, lane = 2)
+    rec.record(100, 1, 4, 2)
+    lines = emit_lines(rec.flush)
+    lane_lines = [x for x in lines if " lane=" in x]
+    nolane_lines = [x for x in lines if " lane=" not in x]
+    ok = (len(lines) == 2 and len(lane_lines) == 1 and len(nolane_lines) == 1
+          and lane_lines[0].endswith(" lane=2")
+          and "rows=1 ctx=1 W=4 rounds=1 prop=4 acc=3 rate=0.750 lane=2" in lane_lines[0]
+          and all(LINE_RE.match(x) for x in lines))
+    check("lane folds into the cell key and parses at the line tail", ok, str(lines))
+    check("lane-less line still parses alongside lane lines (positive control)",
+          len(nolane_lines) == 1 and "rate=0.500" in nolane_lines[0]
+          and LINE_RE.match(nolane_lines[0]) is not None, str(lines))
+    sab = "[GS-DCELL-TEL] rows=1 ctx=1 W=4 rounds=1 prop=4 acc=3 rate=0.750 lane=2 extra"
+    check("malformed line tail is rejected by the parse regex",
+          LINE_RE.match(sab) is None, sab)
+
+
 def test_flush_empties_window():
     rec = dct.Rec()
     rec.record(100, 1, 4, 2)
@@ -162,7 +182,8 @@ def test_new_rec_gate():
 
 CASES = [test_ctx_bucket_edges, test_rows_bucket_ladder, test_aggregation_totals,
          test_boundary_clamps, test_poison_starts_clean, test_emitted_line_shape,
-         test_flush_empties_window, test_cadence_auto_drain, test_new_rec_gate]
+         test_lane_attribution, test_flush_empties_window, test_cadence_auto_drain,
+         test_new_rec_gate]
 
 
 def test_all():

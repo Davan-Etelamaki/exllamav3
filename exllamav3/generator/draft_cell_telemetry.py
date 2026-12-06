@@ -2,9 +2,9 @@
 
 Same per-round outcome as record_draft_stats — accepted tokens against a
 drafted window — aggregated into cells keyed (rows-bucket, ctx-bucket, draft
-width) and emitted as [GS-DCELL-TEL] lines when the window drains, one line
-per filled cell. Judge by accepted tokens (acc) per round, not by proposal
-length.
+width, optional lane) and emitted as [GS-DCELL-TEL] lines when the window
+drains, one line per filled cell. Judge by accepted tokens (acc) per round,
+not by proposal length.
 
 Opt-in: EXL3_DRAFT_CELL_TEL=1, read ONCE at import. When off, new_rec()
 returns None and every call site costs one `is not None` check — no
@@ -75,9 +75,11 @@ class Rec:
         self.recorded = 0
         self.last_drain = time.monotonic()
 
-    def record(self, ctx_tokens, rows, width, accepted):
+    def record(self, ctx_tokens, rows, width, accepted, lane = None):
         """Hot path: one bucket arithmetic and three int bumps per resolved
-        verify round."""
+        verify round. lane is the batch row the round resolved on; a recorded
+        lane extends the cell key and adds a lane field to the line, so
+        per-lane comparison of same-path cells is possible."""
         if width < 0:
             return
         if accepted < 0:
@@ -85,6 +87,8 @@ class Rec:
         elif accepted > width:
             accepted = width
         key = (rows_bucket(rows), ctx_bucket(ctx_tokens), width)
+        if lane is not None:
+            key += (lane,)
         cell = self.cells.get(key)
         if cell is None:
             cell = self.cells[key] = [0, 0, 0]
@@ -99,15 +103,19 @@ class Rec:
     def flush(self):
         """Emit one [GS-DCELL-TEL] line per non-empty cell (sorted keys for
         stable parsing), then leave the counters empty for the next window.
-        prop = summed drafted columns, acc = summed accepted draft tokens."""
+        prop = summed drafted columns, acc = summed accepted draft tokens.
+        Lines for lane-keyed cells carry a trailing lane field."""
         drained = self.cells
         self.cells = {}
         self.recorded = 0
         self.last_drain = time.monotonic()
-        for (rb, cb, width), (rounds, prop, acc) in sorted(drained.items()):
+        for key, (rounds, prop, acc) in sorted(drained.items()):
+            rb, cb, width = key[:3]
+            lane = key[3] if len(key) > 3 else None
             rate = acc / prop if prop else 0.0
+            tail = f" lane={lane}" if lane is not None else ""
             logger.warning(f"[GS-DCELL-TEL] rows={rb} ctx={cb} W={width} "
-                           f"rounds={rounds} prop={prop} acc={acc} rate={rate:.3f}")
+                           f"rounds={rounds} prop={prop} acc={acc} rate={rate:.3f}{tail}")
 
     def snapshot(self):
         """Copy of the current window's cells without draining, for fences

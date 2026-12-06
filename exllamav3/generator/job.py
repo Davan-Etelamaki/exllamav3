@@ -987,7 +987,7 @@ class Job:
                         "rejected_draft_tokens": self.rejected_draft_tokens
                     })
                     if self._depth_rec is not None:
-                        r["draft_depth"] = _dt.export(self._depth_rec)
+                        r["draft_depth"] = _dt.export(self._depth_rec, lane = self.identifier)
                 if eos_reason == "stop_string":
                     self.held_text = rem_held_text
                 rh = {}
@@ -1288,7 +1288,7 @@ class Job:
             "rq_new_tokens": self.rq_new_tokens + self.new_tokens,
             "accepted_draft_tokens": self.accepted_draft_tokens,
             "rejected_draft_tokens": self.rejected_draft_tokens,
-            "draft_depth": _dt.export(self._depth_rec),
+            "draft_depth": _dt.export(self._depth_rec, lane = self.identifier),
             "prompt_tokens": self.rq_prompt_tokens or len(seq.input_ids),
             "cached": self.rq_cached if self.rq_cached is not None else (
                 self.cached_pages, self.cached_pages * PAGE_SIZE + self.cached_tokens),

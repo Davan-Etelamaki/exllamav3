@@ -2293,7 +2293,7 @@ class Generator:
             if self.record_draft_stats:
                 job.draft_stats.append((job.new_tokens, W, acc))
             if self._dcell_stats is not None:
-                self._dcell_stats.record(job.get_max_seq_len(), rows, W, acc)
+                self._dcell_stats.record(job.get_max_seq_len(), rows, W, acc, lane = j)
             pend = getattr(job, "_replay_pending", None)
             if pend is not None:
                 # Hazard-adaptive width bandit, same transitions as the single-pass path
@@ -3199,7 +3199,7 @@ class Generator:
                         ))
                     if self._dcell_stats is not None:
                         self._dcell_stats.record(job.get_max_seq_len(), rows,
-                                                 draft_tokens.shape[-1], accepted_length - 1)
+                                                 draft_tokens.shape[-1], accepted_length - 1, lane = j)
 
                 # The last sampled token leads the next forward
                 self.model.prefetch_tokens([sd_tokens[i] if sd_fast else sampled_token.item()])

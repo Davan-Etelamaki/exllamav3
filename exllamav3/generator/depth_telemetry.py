@@ -82,11 +82,16 @@ def _trim(h):
     return h[:n]
 
 
-def export(rec):
-    """Plain JSON-safe dict, trailing-zero trimmed. None passes through."""
+def export(rec, lane = None):
+    """Plain JSON-safe dict, trailing-zero trimmed. None passes through.
+    lane is the caller's request identity; when present it rides along so a
+    reader can attribute the record to a stream without guessing."""
     if rec is None:
         return None
-    return {"s": rec.steps, "p": _trim(rec.prop), "a": _trim(rec.acc)}
+    out = {"s": rec.steps, "p": _trim(rec.prop), "a": _trim(rec.acc)}
+    if lane is not None:
+        out["lane"] = lane
+    return out
 
 
 def survival(hist, steps):
