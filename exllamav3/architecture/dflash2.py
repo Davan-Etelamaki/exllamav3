@@ -12,6 +12,7 @@ from ..modules.arch_specific.dflash2 import DFlash2Block, DFlash2DynConv, DFlash
 from ..modules.attn import prepare_for_attn
 from ..cache.recurrent_util import prepare_for_recurrence
 from .dflash import DFlashConfig, dflash_update_kv_from_target
+from .loop_taps import resolve_dflash_taps
 from ..util.tensor import get_for_device
 from ..util.device_copy import to_device
 
@@ -253,8 +254,24 @@ class DFlash2Model(Model):
             raise ValueError("DFlash2 mask_token_id is outside the target vocabulary")
         if target.logit_layer_idx is None:
             raise ValueError("DFlash2 target has no compatible LM head")
-        if any(not 0 <= layer_id < target.config.num_hidden_layers
-               for layer_id in self.config.target_layer_ids):
+        # A looped target's tap ids are indices into its unfolded execution stream
+        # (the loop layer map), not physical layers: resolve them to the
+        # (layer, instance) pairs the target's export gates match, so each tap
+        # fires on the trained pass and the pair-set contract engages the tap
+        # count fence in architecture/dflash.py. Targets without a loop map keep
+        # the plain physical-id semantics.
+        loop_map = getattr(target.config, "loop_layer_map", None)
+        visits = loop_map() if callable(loop_map) else None
+        streamed, taps = resolve_dflash_taps(self.config.target_layer_ids, visits)
+        if streamed:
+            self.draft_verifier_params["export_state_layers"] = set(taps)
+            # Whether the trainer read the state one execution earlier (id-1
+            # alignment) and whether the final tap is the last layer's output or
+            # the post-final-norm state is settled by acceptance telemetry, not
+            # statically: print the resolved pairs so a boot can compare them.
+            print("[GS-DFLASH2-TAPS] looped target: stream ids %s -> taps %s"
+                  % (self.config.target_layer_ids, taps), flush = True)
+        elif any(not 0 <= layer_id < target.config.num_hidden_layers for layer_id in taps):
             raise ValueError("DFlash2 target_layer_ids contains a layer outside the target model")
         self.attached_model = weakref.ref(target)
         self.input_layer.attached_model = weakref.ref(target)

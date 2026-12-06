@@ -178,6 +178,9 @@ def dflash_update_kv_from_target(
     for i in range(len(target_hidden)):
         target_hidden[i] = to_device(target_hidden[i], device)
 
+    # Loud count fence at the tap-consume boundary, see check_tap_count: a pair-set
+    # contract is fenced on either consumption path; plain-int contracts pass through
+    check_tap_count(model, target_hidden)
     # Projection concatenated states to hidden size, once; or the stacked taps, for per-layer contexts
     layer_context = getattr(model, "layer_context", None)
     if layer_context is None:
@@ -185,8 +188,6 @@ def dflash_update_kv_from_target(
         target_hidden = model.input_layer.proj.forward(target_hidden, {}, out_dtype = torch.half)
         target_hidden = model.input_layer.norm.forward(target_hidden, {}, out_dtype = torch.half)
     else:
-        # Loud count fence at the tap-consume boundary, see check_tap_count
-        check_tap_count(model, target_hidden)
         target_hidden = torch.stack(target_hidden, dim = 2)
         # A: per-column stats of the stacked target taps. col3 ~= unit RMS =>
         # the norm tap is live; an anomalous col0-2 gradient => slot mispairing.
