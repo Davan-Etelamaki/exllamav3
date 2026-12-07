@@ -210,19 +210,26 @@ class HCWorkspaceEntry(nn.Module):
         self.commit_staged(self.stage_from_ckpt(
             tensors, p_idx=p_idx, rem_idx=rem_idx, per_pass=per_pass, max_slot=max_slot))
 
+    @staticmethod
+    def _flat(t: torch.Tensor, hc_mult: int, hidden_size: int) -> torch.Tensor:
+        if t.ndim >= 2 and t.shape[-1] == hidden_size and t.shape[-2] == hc_mult:
+            return t.reshape(*t.shape[:-2], hc_mult * hidden_size)
+        return t
+
     def forward(self, anchor: torch.Tensor, s_prev: torch.Tensor) -> torch.Tensor:
         """FP32 accumulation always; returns in the caller's dtype (oracle
         strata_layers.py:157-167 — bit-for-bit at fp32 storage)."""
         orig_dtype = anchor.dtype
-        af = anchor.float()
-        sf = s_prev.float()
+        orig_shape = anchor.shape
+        af = self._flat(anchor.float(), self.hc_mult, self.hidden_size)
+        sf = self._flat(s_prev.float(), self.hc_mult, self.hidden_size)
         ns = self.norm_s(sf)
         na = self.norm_a(af)
         s_hat = ns * rms_per_stream(af, self.hc_mult, eps=1e-6)
         cat = torch.cat([ns, na], dim=-1)
         delta = (cat @ self.entry_a_t.float()) @ self.entry_b_t.float()
         out = af + self.gs_eff.float() * (s_hat - af) + self.gm_eff.float() * delta
-        return out.to(orig_dtype)
+        return out.reshape(orig_shape).to(orig_dtype)
 
 
 class HCCrossPassMixer(nn.Module):
@@ -302,8 +309,10 @@ class HCCrossPassMixer(nn.Module):
         delta, gated blend on x. FP32 accumulation in storage dtype; returns in
         the caller's dtype."""
         orig_dtype = x.dtype
-        u = self.norm(m_prev.float())
+        orig_shape = x.shape
+        xf = HCWorkspaceEntry._flat(x.float(), self.hc_mult, self.hidden_size)
+        mf = HCWorkspaceEntry._flat(m_prev.float(), self.hc_mult, self.hidden_size)
+        u = self.norm(mf)
         delta = (u @ self.mix_a_t.float()) @ self.mix_b_t.float()
-        xf = x.float()
         out = xf + self.dk_eff.float() * xf + self.g_eff.float() * delta
-        return out.to(orig_dtype)
+        return out.reshape(orig_shape).to(orig_dtype)
