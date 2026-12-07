@@ -16,6 +16,7 @@ _REPLAY_HYST = os.environ.get("EXL3_REPLAY_HYST", "0") == "1"
 _REPLAY_RELAX_VETO = os.environ.get("EXL3_REPLAY_RELAX_VETO", "0") == "1"
 _REPLAY_SKIP_MTP = os.environ.get("EXL3_REPLAY_SKIP_MTP", "0") == "1"
 _REPLAY_BATCH_CAP = os.environ.get("EXL3_REPLAY_BATCH_CAP", "0") == "1"
+_REPLAY_RAMP_CAP = os.environ.get("EXL3_REPLAY_RAMP_CAP", "0") == "1"
 _SD_FASTSYNC = os.environ.get("EXL3_SD_FASTSYNC", "1") == "1"
 # Optional width gate: when > 0, rounds proposing fewer than this many tokens
 # take the serial path; narrow rounds barely amortize the fast path's one
@@ -1914,7 +1915,13 @@ class Generator:
                     # continuation past the anchor is the draft. Verification runs to
                     # the first failed token; hazard memory (replay_cap) halves the
                     # aim on a mid-draft reject and restores R on a full accept.
-                    w = min(R, max(H, getattr(job, "replay_cap", R)))
+                    cap = getattr(job, "replay_cap", None)
+                    if cap is None and _REPLAY_RAMP_CAP:
+                        # First jump: aim to trail the current match instead of leaping to
+                        # full capacity. The suffix automaton is memoized per row state, so
+                        # a probe at full width is cheap and returns the same matched length.
+                        cap = min(R, max(32, job.get_hybrid_draft(R)[1] * 4))
+                    w = min(R, max(H, R if cap is None else cap))
                 else:
                     w = min(R, max(H, getattr(job, "replay_width",
                                               getattr(self, "_replay_warm", 0) or H)))
