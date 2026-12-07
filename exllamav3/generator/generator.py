@@ -2986,7 +2986,7 @@ class Generator:
                               "seqs", len(job.sequences),
                               "probs", job.return_probs, job.return_top_tokens,
                               "steps", [type(st).__name__ for st in getattr(job.sampler, "steps", ())],
-                              "seed", job.sampler.reqs_torch_seed, flush = True)
+                              "seed", job.sampler.reqs_torch_seed, )
                 sd_tokens = None
                 if sd_fast:
                     Wp = batch_logits.shape[1]
@@ -3032,9 +3032,9 @@ class Generator:
                     self.sd_fast_rounds += 1
                     if self.sd_fast_rounds == 1:
                         logger.debug(f"SDFAST armed: first fast round, W={Wp}"
-                              + (", exact penalty rows" if sd_pen_need else ""), flush = True)
+                              + (", exact penalty rows" if sd_pen_need else ""), )
                     elif self.sd_fast_rounds % 500 == 0:
-                        logger.debug(f"SDFAST rounds={self.sd_fast_rounds}", flush = True)
+                        logger.debug(f"SDFAST rounds={self.sd_fast_rounds}", )
 
                 # Positions within a job are independent when no per-position constraint advances between
                 # them: no active filter (masks are rebuilt per accepted position), no sampling past IDs
@@ -3104,7 +3104,7 @@ class Generator:
                             if self._wg_rn < 100:
                                 self._wg_rn += 1
                                 logger.debug(f"REQ #{self._wg_rn} acc={job.accepted_draft_tokens} "
-                                      f"rej={job.rejected_draft_tokens}", flush = True)
+                                      f"rej={job.rejected_draft_tokens}", )
                             completed_jobs.append(job)
                             break
 
@@ -3187,7 +3187,7 @@ class Generator:
                         logger.debug(f"INIT draft={type(_dm).__name__} attached_is_model={_ais} "
                               f"draft_head={'None' if _dh is None else type(_dh).__name__ + '@' + hex(id(_dh))} "
                               f"target_head={'None' if _th is None else type(_th).__name__ + '@' + hex(id(_th))} "
-                              f"shared={_dh is _th and _dh is not None}", flush = True)
+                              f"shared={_dh is _th and _dh is not None}", )
                     if self._wg_n < 50:
                         self._wg_n += 1
                         _Wg = batch_logits.shape[1]
@@ -3201,7 +3201,7 @@ class Generator:
                         _lg = int(job.current_device_ids.shape[1]) if job.current_device_ids is not None else -1
                         logger.info(f"R #{self._wg_n} fast={sd_fast} j={j} W={_Wg} "
                               f"acc={accepted_length - 1} prop={_Wg - 1} len={_lg} "
-                              f"draft={_dg} tgt={_tg} eq={_eg}", flush = True)
+                              f"draft={_dg} tgt={_tg} eq={_eg}", )
                     pend = getattr(job, "_replay_pending", None)
                     if pend is not None:
                         if _REPLAY_DEBUG:
