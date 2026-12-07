@@ -909,8 +909,7 @@ class Generator:
             # p25: a hinted request is on its way in - shrink to one page so its handler can
             # finish event-loop passes while a long prefill is in flight.
             self.admission_hint -= 1
-            live_shrink = self.max_chunk_size
-            self.max_chunk_size = min(live_shrink, PAGE_SIZE)
+            live_shrink = min(self.max_chunk_size, PAGE_SIZE)
         results = []
         n_active_before = len(self.active_jobs)
         self.iterate_start_jobs(results)
@@ -942,6 +941,10 @@ class Generator:
                 deferred = [job for job in prefilling if job is not selected]
         else:
             self.prefill_cooldown_left = 0
+        if live_shrink:
+            # A hinted round runs at most one page of prefill per job: clamp the local chunk
+            # so the rotation gate keeps comparing against the real max_chunk_size.
+            chunk_size = live_shrink if chunk_size is None else min(chunk_size, live_shrink)
         for job in list(self.active_jobs):
             if any(job is d for d in deferred):
                 continue
@@ -949,9 +952,6 @@ class Generator:
                 job.prefill(results, chunk_size)
             except Exception as e:
                 self.reap_failed_job(job, e, results)
-
-        if live_shrink:
-            self.max_chunk_size = live_shrink
 
         # Recurrent checkpoints
         if self.recurrent_cache is not None:
