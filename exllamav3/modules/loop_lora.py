@@ -135,6 +135,12 @@ class PerPassLoRAAdapter:
         return select_perpass_slot(self.slots.get(module_key, []), instance)
 
     def register(self, module_key: str, target, slots: List[Optional[Tuple[torch.Tensor, torch.Tensor]]]) -> None:
+        dev = getattr(target, "device", None)
+        if dev is not None:
+            slots = [
+                None if s is None else (s[0].to(dev), s[1].to(dev))
+                for s in slots
+            ]
         self.slots[module_key] = slots
         self.targets[module_key] = target
         target.lora_perpass[self] = slots
