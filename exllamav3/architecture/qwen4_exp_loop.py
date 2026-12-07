@@ -530,18 +530,19 @@ class LoopSeamModule(Module):
     def forward(self, x: torch.Tensor, params: dict, out_dtype=None):
         sk = self.slot_kind
         if sk == "cap":
+            snap = x.clone()
             prev = params.get(KEY_PASS_PREV)
             if prev is not None:
                 params[KEY_PASS_PREV2] = prev
-            params[KEY_PASS_PREV] = x
+            params[KEY_PASS_PREV] = snap
             # The anchor seam carries key_slot=KEY_ANCHOR: publish the anchor
             # (prelude output) so the workspace-entry carrier mixes against it.
             # Without this the anchor is never written and the entry gate reads
             # an unset/stale anchor -> garbage across passes.
             if self.key_slot is not None:
-                params[self.key_slot] = x
+                params[self.key_slot] = snap
             if self.first:
-                params[KEY_M0] = x
+                params[KEY_M0] = snap
             return x
         if sk == "entry":
             anchor = params[KEY_ANCHOR]
