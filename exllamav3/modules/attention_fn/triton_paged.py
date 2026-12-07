@@ -4474,6 +4474,8 @@ def fn_nvfp4_paged_decode(args: AttnArgs) -> torch.Tensor | None:
                 k_scales = args.k_scales,
                 v_scales = args.v_scales,
                 nvfp4 = True,
+                k_mean = args.k_mean,
+                sealkv_fp16 = args.sealkv_fp16,
                 pre_appended_len = l,
                 max_kv_len = args.max_kv_len,
             ))
@@ -4494,6 +4496,9 @@ def fn_nvfp4_paged_decode(args: AttnArgs) -> torch.Tensor | None:
         k_scales = args.k_scales,
         v_scales = args.v_scales,
         nvfp4 = True,
+        k_mean = args.k_mean,
+        sealkv_fp16 = args.sealkv_fp16,
+        pre_appended_len = args.pre_appended_len,
         max_kv_len = args.max_kv_len,
     )
 

@@ -281,6 +281,12 @@ def _qsa_sparse_split_kernel(
     KFMT: tl.constexpr = 0,  # QCK == 0 storage: 1 = fp8 E4M3 plane (cast), 2 = NVFP4 packed nibbles
     VFMT: tl.constexpr = 0,  # QCV == 0 storage: 1 = fp8 E4M3 plane (cast), 2 = NVFP4 packed nibbles
     FINAL: tl.constexpr = False, # single-split direct fp16 write to partial_o (skips combine)
+    k_mean_ptr = None,
+    k_fp16_ptr = None,
+    v_fp16_ptr = None,
+    fp16_slot_ptr = None,
+    HAS_K_MEAN: tl.constexpr = False,
+    HAS_SEALKV_FP16: tl.constexpr = False,
 ):
     """Gathered GQA flash-decoding phase 1 over an index list, q_len == 1: one program per
     (batch, kv_head, h_block, split), iterating the row's indices instead of the sequential
@@ -350,7 +356,9 @@ def _qsa_sparse_split_kernel(
             if KFMT == 2:
                 # NVFP4 pages: nibble decode + per-16 E4M3 scales, raw domain (no H32)
                 k_tile = _nvfp4_load_kt(k_cache, k_scales, tok, valid_n, kv_head,
-                                        BLOCK_N, n_kv_heads, head_dim, head_dim)
+                                        BLOCK_N, n_kv_heads, head_dim, head_dim,
+                                        page_size, k_mean_ptr, k_fp16_ptr, fp16_slot_ptr,
+                                        HAS_K_MEAN, HAS_SEALKV_FP16)
             elif QCK > 0:
                 k_tile = _qc_load_kt(k_cache, k_scales, tok, kv_head, offs_d, valid_n, QCK, n_kv_heads, head_dim, head_dim)
             else:
@@ -372,7 +380,9 @@ def _qsa_sparse_split_kernel(
             if VFMT == 2:
                 # NVFP4 pages: nibble decode + per-16 E4M3 scales, unrotated (combine does not rotate)
                 v_tile = _nvfp4_load_v(v_cache, v_scales, tok, valid_n, kv_head,
-                                       BLOCK_N, n_kv_heads, head_dim, head_dim)
+                                       BLOCK_N, n_kv_heads, head_dim, head_dim,
+                                       page_size, v_fp16_ptr, fp16_slot_ptr,
+                                       HAS_SEALKV_FP16)
             elif QCV > 0:
                 # Rotated-domain values: partials stay rotated when FINAL=False
                 v_tile = _qc_load_v(v_cache, v_scales, tok, kv_head, offs_d, valid_n, QCV, n_kv_heads, head_dim, head_dim)
@@ -423,6 +433,7 @@ def qsa_sparse_attend_rows(
     kv_format: str = "fp16",       # "fp16" | "fp8" | "nvfp4" page storage (ignored with qc)
     k_scales: torch.Tensor | None = None,   # NVFP4 per-16 E4M3 scales (kv_format = "nvfp4")
     v_scales: torch.Tensor | None = None,
+    sealkv: tuple | None = None,            # SealKV: (k_mean, k_fp16, v_fp16, page_fp16_slot)
 ) -> torch.Tensor:
     """Eager gathered GQA attention, one index list per query row: the sparse prefill /
     eager-fallback form of the BC sparse decode kernels. block_table = None runs the flat
@@ -483,8 +494,10 @@ def qsa_sparse_attend_rows(
     # Triton JIT launches on the CURRENT device; with a model split across GPUs this
     # layer's device need not be current
     with torch.cuda.device(dev):
+        has_sealkv = kv_format == "nvfp4" and sealkv is not None
+        km_ptr, kfp16_ptr, vfp16_ptr, slot_ptr = sealkv if has_sealkv else (q, q, q, q)
         ladder = [(bn, ns) for ns in (2, 1) for bn in halving_ladder(BLOCK_N)]
-        pick_key = (H, kvh, hd, K_pad, paged, k_bits, v_bits, kfmt, vfmt, final, BLOCK_H, ladder[0])
+        pick_key = (H, kvh, hd, K_pad, paged, k_bits, v_bits, kfmt, vfmt, final, has_sealkv, BLOCK_H, ladder[0])
         dummy_f = _get_dummy_f32(dev)
         block_n, num_stages = pick_config(
             dev, "qsa_sparse_split", pick_key, ladder,
@@ -496,6 +509,8 @@ def qsa_sparse_attend_rows(
                 head_dim = hd, K_pad = K_pad, scale = float(sm_scale),
                 BLOCK_H = BLOCK_H, BLOCK_N = cfg[0], PAGED = 1 if paged else 0,
                 QCK = k_bits, QCV = v_bits, KFMT = kfmt, VFMT = vfmt, FINAL = final,
+                k_mean_ptr = km_ptr, k_fp16_ptr = kfp16_ptr, v_fp16_ptr = vfp16_ptr,
+                fp16_slot_ptr = slot_ptr, HAS_K_MEAN = has_sealkv, HAS_SEALKV_FP16 = has_sealkv,
                 num_warps = 4, num_stages = cfg[1],
             ),
         )
@@ -510,6 +525,8 @@ def qsa_sparse_attend_rows(
                 head_dim = hd, K_pad = K_pad, scale = float(sm_scale),
                 BLOCK_H = BLOCK_H, BLOCK_N = block_n, PAGED = 1 if paged else 0,
                 QCK = k_bits, QCV = v_bits, KFMT = kfmt, VFMT = vfmt, FINAL = True,
+                k_mean_ptr = km_ptr, k_fp16_ptr = kfp16_ptr, v_fp16_ptr = vfp16_ptr,
+                fp16_slot_ptr = slot_ptr, HAS_K_MEAN = has_sealkv, HAS_SEALKV_FP16 = has_sealkv,
                 num_warps = 4, num_stages = num_stages,
             )
         else:
@@ -523,6 +540,8 @@ def qsa_sparse_attend_rows(
                 head_dim = hd, K_pad = K_pad, scale = float(sm_scale),
                 BLOCK_H = BLOCK_H, BLOCK_N = block_n, PAGED = 1 if paged else 0,
                 QCK = k_bits, QCV = v_bits, KFMT = kfmt, VFMT = vfmt, FINAL = False,
+                k_mean_ptr = km_ptr, k_fp16_ptr = kfp16_ptr, v_fp16_ptr = vfp16_ptr,
+                fp16_slot_ptr = slot_ptr, HAS_K_MEAN = has_sealkv, HAS_SEALKV_FP16 = has_sealkv,
                 num_warps = 4, num_stages = num_stages,
             )
             rows_sub, d_sub = combine_subtiles(BLOCK_H, hd)

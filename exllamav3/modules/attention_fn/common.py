@@ -42,10 +42,9 @@ class AttnArgs(NamedTuple):
     k_scales: torch.Tensor | None = None   # per-group scales for a quantized k_cache (unused by
                                         # dispatch: quant-direct calls carry q_cache instead)
     v_scales: torch.Tensor | None = None   # companion of k_scales
-
-    k_scales: torch.Tensor | None = None   # per-group scales for a quantized k_cache (unused by
-                                        # dispatch: quant-direct calls carry q_cache instead)
-    v_scales: torch.Tensor | None = None   # companion of k_scales
+    k_mean: torch.Tensor | None = None     # SealKV: per-page K channel mean
+    sealkv_fp16: tuple | None = None       # SealKV: (k_fp16, v_fp16, page_fp16_slot)
+    pre_appended_len: int = 0              # tokens already written into cache; count, don't append
 
     def sanity_check(self):
         # Cache must be paged

@@ -165,6 +165,9 @@ def attn_dispatch(
     int8sf_pre = False  # int8sf wrote the new K/V (quantized) into its pages before attention
     k_scales = None
     v_scales = None
+    k_mean = None
+    sealkv_fp16 = None
+    pre_appended_len = 0
     nvfp4_generic = False
     if cache is not None:
         assert block_table is not None
@@ -205,6 +208,13 @@ def attn_dispatch(
             # dequant of the used pages into a contiguous fp16 pool, then ordinary fp16 kernels.
             k_cache, v_cache = layer.k, layer.v
             k_scales, v_scales = layer.ks, layer.vs
+            skv = layer.get_sealkv()
+            if skv is not None:
+                layer.update_kv(cache_seqlens, block_table, k, v, q_len)
+                k_mean = skv[0]
+                sealkv_fp16 = (skv[1], skv[2], skv[3])
+                pre_appended_len = q_len
+                k = v = None
             fp8_fast = True
         elif (
             isinstance(layer, CacheLayer_fp8) and
@@ -280,6 +290,9 @@ def attn_dispatch(
         staging_pages = staging_pages,
         k_scales = k_scales,
         v_scales = v_scales,
+        k_mean = k_mean,
+        sealkv_fp16 = sealkv_fp16,
+        pre_appended_len = pre_appended_len,
         rel_bias = rel_bias,
     )
     # Quant-direct calls select among the qc-aware backends only; a separate hint slot keeps a function that
