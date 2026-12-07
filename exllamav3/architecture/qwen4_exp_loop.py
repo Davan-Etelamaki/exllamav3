@@ -373,6 +373,18 @@ class Qwen4ExpLoopModel(Model):
             self.mount_loop_overlay()
         return r
 
+    @override
+    def load_gen(self, *args, **kwargs):
+        for m in self.loop_aux:
+            m._in_load = True
+        try:
+            yield from super().load_gen(*args, **kwargs)
+        finally:
+            for m in self.loop_aux:
+                m._in_load = False
+        if getattr(self.config, "loop_enabled", False) and not self.overlay_loaded:
+            self.mount_loop_overlay()
+
     def overlay_files(self, path: str):
         """Sidecar is ONE safetensors (real ckpt_final.safetensors or
         ckpt_best.safetensors) or a converted directory holding shard .safetensors
@@ -524,12 +536,16 @@ class LoopSeamModule(Module):
             if self.mode == "residual_refine":    # reference variant: x = m_prev
                 return x
             if self.carrier is None:
+                if getattr(self, "_in_load", False):
+                    return x
                 raise RuntimeError(f"{self.key}: workspace-entry carrier not mounted (fail-closed)")
             return self.carrier(anchor, x)
         if sk == "mixer":
             if self.disabled:
                 return x
             if self.carrier is None:
+                if getattr(self, "_in_load", False):
+                    return x
                 raise RuntimeError(f"{self.key}: cross-pass mixer carrier not mounted (fail-closed)")
             return self.carrier(x, params[KEY_PASS_PREV])
         if sk == "loopcd":
