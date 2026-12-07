@@ -615,7 +615,8 @@ class QSAIndexer(Module):
             .view(bsz, seqlen, H, dk)
         kraw = self._workspace(R, R * dk, torch.half, "qsa_up_k", dev) \
             .view(bsz, seqlen, dk)
-        use_cvt_e2m1 = torch.cuda.get_device_capability(dev)[0] >= 10
+        from ..cache.nvfp4 import _nvfp4_quant_consts
+        use_cvt_e2m1 = _nvfp4_quant_consts(dev)["USE_CVT_E2M1"]
         with torch.cuda.device(dev):
             _qsa_stage_kernel[(R, H + 1)](
                 qk, self._norm_w_half("q", dev), q, kraw, R,
