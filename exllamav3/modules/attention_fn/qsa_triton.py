@@ -165,11 +165,12 @@ def _qsa_pool_update_kernel(
     r_hi = y_hi * cosv + y_lo * sinv
 
     prow = pool_plane + (phys0.to(tl.int64) * (page_size // P) + pool % (page_size // P)) * D
-    tl.store(prow + offs_h, r_lo)
-    tl.store(prow + HALF + offs_h, r_hi)
+    out_ty = pool_plane.dtype.element_ty
+    tl.store(prow + offs_h, r_lo.to(out_ty))
+    tl.store(prow + HALF + offs_h, r_hi.to(out_ty))
     if PASS > 0:
         y_ps = (m_ps * rstd * (tl.load(k_norm_w + offs_p, mask = ps_ok, other = 0.0).to(tl.float32) + 1.0)).to(tl.float16)
-        tl.store(prow + offs_p, y_ps, mask = ps_ok)
+        tl.store(prow + offs_p, y_ps.to(out_ty), mask = ps_ok)
 
 
 @triton.jit(do_not_specialize = ["k_len", "num_pages_per_seq", "num_splits", "split_len"])

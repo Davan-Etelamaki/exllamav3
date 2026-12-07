@@ -441,7 +441,7 @@ class Qwen4ExpLoopModel(Model):
         entries, mixers = stage_carriers(
             tensors, hidden_size=c.hidden_size, hc_mult=c.hc_mult,
             entry_rank=c.entry_rank, mixer_rank=c.mixer_rank,
-            core_steps=ce - cs, T=T, storage_dtype=torch.float32, layout=layout)
+            core_steps=ce - cs, T=T, storage_dtype=torch.bfloat16, layout=layout)
         if self.modules_dict is None:
             self.modules_dict = {m.key: m for m in self}
         adapter, census = load_loop_lora(

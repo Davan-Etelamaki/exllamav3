@@ -778,7 +778,7 @@ def _dsa_indexer_kernel(
     for h in range(H_i):
         qh = tl.load(q_idx + (offs_m * H_i + h)[:, None] * D_i + offs_d[None, :],
                      mask = valid_m[:, None], other = 0.0)
-        logits = tl.dot(qh, kt)
+        logits = tl.dot(qh, kt.to(qh.dtype))
         wh = tl.load(w + offs_m * H_i + h, mask = valid_m, other = 0.0)
         acc += tl.maximum(logits, 0.0) * wh[:, None].to(tl.float32)
 
@@ -866,7 +866,7 @@ def _dsa_indexer_fewq_kernel(
         k_rows = offs_n.to(tl.int64)
     k = tl.load(k_idx + k_rows[:, None] * D_i + offs_d[None, :],
                 mask = valid_n[:, None], other = 0.0)                      # (N, D)
-    logits = tl.dot(qh, tl.trans(k))                                       # (H_pad, N)
+    logits = tl.dot(qh, tl.trans(k.to(qh.dtype)))                           # (H_pad, N)
     wh = tl.load(w + r * H_i + offs_h, mask = valid_h, other = 0.0)
     acc = tl.sum(tl.maximum(logits, 0.0) * wh[:, None].to(tl.float32), axis = 0) * scale
 

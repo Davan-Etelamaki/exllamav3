@@ -175,7 +175,7 @@ def _mla_plane_update_kernel(
 
     offs = tl.arange(0, D)
     dst_d = DST_D if DST_D > 0 else D
-    tl.store(plane_cache + tok * dst_d + DST_OFF + offs, tl.load(rows_new + row * D + offs))
+    tl.store(plane_cache + tok * dst_d + DST_OFF + offs, tl.load(rows_new + row * D + offs).to(plane_cache.dtype.element_ty))
 
 
 @triton.jit(do_not_specialize = ["R"])

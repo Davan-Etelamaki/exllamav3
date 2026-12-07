@@ -35,8 +35,8 @@ class QSAPlanes:
     @override
     def alloc(self, device: torch.device):
         super().alloc(device)
-        self.raw_k = torch.zeros(self.raw_k_shape, dtype = torch.half, device = device)
-        self.pooled = torch.zeros(self.pooled_shape, dtype = torch.half, device = device)
+        self.raw_k = torch.zeros(self.raw_k_shape, dtype = torch.float8_e4m3fn, device = device)
+        self.pooled = torch.zeros(self.pooled_shape, dtype = torch.float8_e4m3fn, device = device)
 
     @override
     def free(self):
@@ -58,7 +58,7 @@ class QSAPlanes:
     @override
     def storage_size(self):
         return super().storage_size() + \
-            (np.prod(self.raw_k_shape) + np.prod(self.pooled_shape)) * torch.half.itemsize
+            (np.prod(self.raw_k_shape) + np.prod(self.pooled_shape)) * torch.float8_e4m3fn.itemsize
 
 
 class CacheLayer_qsa(QSAPlanes, CacheLayer_fp16):
