@@ -14,6 +14,7 @@ _REPLAY_DEBUG = os.environ.get("EXL3_REPLAY_DEBUG", "0") == "1"
 _REPLAY_OPT = os.environ.get("EXL3_REPLAY_OPT", "0") == "1"
 _REPLAY_HYST = os.environ.get("EXL3_REPLAY_HYST", "0") == "1"
 _REPLAY_RELAX_VETO = os.environ.get("EXL3_REPLAY_RELAX_VETO", "0") == "1"
+_REPLAY_SKIP_MTP = os.environ.get("EXL3_REPLAY_SKIP_MTP", "0") == "1"
 _SD_FASTSYNC = os.environ.get("EXL3_SD_FASTSYNC", "1") == "1"
 # Optional width gate: when > 0, rounds proposing fewer than this many tokens
 # take the serial path; narrow rounds barely amortize the fast path's one
@@ -974,10 +975,16 @@ class Generator:
             if self.dflash_draft:
                 draft_tokens = self.iterate_draftmodel_dflash_gen(results, draft_window)
             elif self.mtp_draft:
-                # The main model's CPU MoE worker stays hot through the draft, the head's until it ends
-                set_moe_cpu_hot(self.model.config, text = True, draft = True)
-                draft_tokens = self.iterate_draftmodel_mtp_gen(results, draft_window)
-                set_moe_cpu_hot(self.model.config, text = True, draft = False)
+                if _REPLAY_SKIP_MTP and self._replay_only_round():
+                    # Every row drafts from its replay bandit this round: skip the head's
+                    # forwards and clear the confidence record as the draft fn's entry does.
+                    self._draft_conf_round = None
+                    draft_tokens = None
+                else:
+                    # The main model's CPU MoE worker stays hot through the draft, the head's until it ends
+                    set_moe_cpu_hot(self.model.config, text = True, draft = True)
+                    draft_tokens = self.iterate_draftmodel_mtp_gen(results, draft_window)
+                    set_moe_cpu_hot(self.model.config, text = True, draft = False)
             else:
                 draft_tokens = self.iterate_draftmodel_gen(results, draft_window)
 
@@ -1842,6 +1849,24 @@ class Generator:
             logger.debug("draft_max_rows %d, %d rows: draft window %d",
                          self.draft_max_rows, rows, limited)
         return limited
+
+    def _replay_only_round(self):
+        """
+        Whether every generating row has its replay-bandit gate open, so the round's draft
+        would come from the suffix-match continuation rather than the short-range drafter.
+        """
+        if not self.hybrid_draft_tokens:
+            return False
+        H = self.row_limited(self.hybrid_draft_tokens)
+        if not H or self.replay_max_tokens <= H:
+            return False
+        jobs = [job for job in self.active_jobs if job.is_prefill_done()]
+        if not jobs:
+            return False
+        return all(getattr(job, "replay_streak", 0) >= self.replay_gate_rounds or
+                   (_REPLAY_HYST and _REPLAY_OPT and getattr(job, "replay_cap", 0) > H)
+                   for job in jobs)
+
 
     def iterate_hybrid_gen(self, draft_tokens: torch.Tensor | None, H: int):
         """
