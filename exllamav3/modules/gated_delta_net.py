@@ -344,10 +344,15 @@ class GDNState:
         """Drop ephemeral Stage state in O(1) without running rewind or replay kernels."""
         if not _GDN_STAGED:
             return
+        last_history = self.last_history
+        if last_history > 0 and not self.cache.model.loaded_tp:
+            for l in self.cache.get_all_recurrent_layers().values():
+                if getattr(l, "stage_conv_state", None) is None:
+                    l.rewind(self.slot, last_history, last_history + 1)
         if self._staged_base_pos is not None:
             self.position = self._staged_base_pos
-        elif self.last_history > 0:
-            self.position -= self.last_history + 1
+        elif last_history > 0:
+            self.position -= last_history + 1
         self._staged = False
         self._staged_base_pos = None
         self.last_history = 0
