@@ -1056,6 +1056,7 @@ class Attention(Module):
         cu_seqlens = get_for_device(params, "cu_seqlens", self.device, None) if self.use_cu_seqlens else None
         max_seqlen = params["max_seqlen"] if cu_seqlens is not None else None
         simulate_kv_quant = params.get("sim_kvq", None)
+        active_mask = get_for_device(params, "active_mask", self.device, None)
 
         # QSA: Above sparse threshold, project/pool/select and attend through the gathered-GQA kernel
         # (flat-K/V variant of the BC sparse kernels)
