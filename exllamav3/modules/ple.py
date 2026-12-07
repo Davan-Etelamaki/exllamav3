@@ -696,7 +696,7 @@ class PLELayer(Module):
                 slots = [rs.slot for rs in rsg[:ids.shape[0]]]
             assert len(slots) == ids.shape[0]
             ctx = self.ple_embedding.context_len
-            prev_ids = torch.stack([id_state[s, :ctx] for s in slots])
+            prev_ids = torch.stack([id_state[s, :ctx] for s in slots]).to(ids.device)
             return torch.cat((prev_ids, ids), dim = 1), rsl, slots
         assert params.get("position", 0) == 0, \
             "PLELayer requires recurrent states for forwards past position 0"
@@ -908,7 +908,7 @@ class PLELayer(Module):
                     if wst > ctx:
                         if avail > 1:
                             rl = min(wst - ctx, avail)
-                            id_state[s, ctx : ctx + rl] = hrow[hrow.shape[0] - ctx - rl : hrow.shape[0] - ctx].flip(0)
+                            id_state[s, ctx : ctx + rl] = hrow[hrow.shape[0] - ctx - rl : hrow.shape[0] - ctx].flip(0).to(id_state.device)
                             rsl.ring_valid[s] = rl
                         else:
                             ev = id_state[s, 0].clone()
