@@ -1,4 +1,6 @@
 from __future__ import annotations
+import os
+from concurrent.futures import ThreadPoolExecutor
 from typing_extensions import override
 import torch
 from ..model.config import Config
@@ -21,6 +23,10 @@ pass actually touches (see RowTable). The module is quantization-agnostic:
 crossed with resident (RAM) or streamed (disk) storage gives four load modes, all returning
 identical results for the same table contents.
 """
+
+
+def _ple_markov_prefetch_enabled() -> bool:
+    return os.environ.get("EXL3_PLE_MARKOV_PREFETCH", "0") != "0"
 
 
 def _find_nth_prime_after(start: int, count: int) -> int:
@@ -90,6 +96,9 @@ class NGramEmbedding(Module):
         self.layer_multipliers = None
         self.codebook = None
         self._disjoint_heads = False
+        self._markov_counts: dict[int, dict[int, int]] = {}
+        self._markov_top4: dict[int, list[int]] = {}
+        self._pending: list[dict] = []
 
         self.caps.update({"prefer_cpu": True})
 
@@ -204,6 +213,9 @@ class NGramEmbedding(Module):
 
     @override
     def unload(self):
+        self._pending.clear()
+        self._markov_counts.clear()
+        self._markov_top4.clear()
         if self.table is not None:
             self.table.close()
         if self.scale is not None:
@@ -403,6 +415,78 @@ class NGramEmbedding(Module):
         if history.shape[0] == 1 and history.shape[1] - self.context_len == 1:
             self.table.prefetch_decode(history, self.num_heads, self._resolve)
 
+    def update_markov(self, tok_prev: int, tok_next: int):
+        """Update lightweight CPU tok_prev -> top-4 next_tok transition table."""
+        counts = self._markov_counts.get(tok_prev)
+        if counts is None:
+            if len(self._markov_counts) >= 65536:
+                evict_k = next(iter(self._markov_counts))
+                self._markov_counts.pop(evict_k, None)
+                self._markov_top4.pop(evict_k, None)
+            counts = {}
+            self._markov_counts[tok_prev] = counts
+        counts[tok_next] = counts.get(tok_next, 0) + 1
+        if len(counts) > 64:
+            # Keep bounded fanout per source token
+            top_items = sorted(counts.items(), key = lambda kv: kv[1], reverse = True)[:16]
+            counts = dict(top_items)
+            self._markov_counts[tok_prev] = counts
+        self._markov_top4[tok_prev] = [
+            k for k, _ in sorted(counts.items(), key = lambda kv: kv[1], reverse = True)[:4]
+        ]
+
+    def predict_next_tokens(self, tok_prev: int) -> list[int]:
+        """Return top-4 predicted next tokens following tok_prev."""
+        return list(self._markov_top4.get(tok_prev, ()))
+
+    def _update_markov_from_ids(self, ids: torch.Tensor):
+        if ids.shape[1] < 2:
+            return
+        for b in range(ids.shape[0]):
+            self.update_markov(int(ids[b, -2].item()), int(ids[b, -1].item()))
+
+    def prefetch_markov(self, ids: torch.Tensor):
+        """Queue async row prefetch hints for top-4 predicted next tokens."""
+        if self.table is None or ids.dim() != 2 or ids.shape[0] != 1 or ids.shape[1] < 1:
+            return
+        tok_curr = int(ids[0, -1].item())
+        preds = self._markov_top4.get(tok_curr)
+        if not preds:
+            return
+        if self.context_len > 0:
+            ctx = ids[0, -self.context_len:]
+            if ctx.numel() < self.context_len:
+                pad = ctx.new_full((self.context_len - ctx.numel(),), self.eos_token_id)
+                ctx = torch.cat((pad, ctx), dim = 0)
+            cand_rows = [torch.cat((ctx, ctx.new_tensor([t])), dim = 0) for t in preds]
+        else:
+            cand_rows = [ids.new_tensor([t]) for t in preds]
+        cand_hist = torch.stack(cand_rows, dim = 0).contiguous()
+
+        # Stage top-1 candidate into RowTable._pending when no other prefetch is queued
+        if not self.table._pending:
+            self.table.prefetch(cand_hist[:1], self.num_heads, self._resolve)
+
+        # Advise OS page cache asynchronously for all top-4 candidates when disk-streamed
+        fut = None
+        if self.table.on_disk:
+            if self.table._executor is None:
+                self.table._executor = ThreadPoolExecutor(max_workers = 1, thread_name_prefix = "row_prefetch")
+            def _advise_candidates(ch = cand_hist):
+                ng_ids = self.compute_ngram_ids(ch, 1)
+                uids = torch.unique(ng_ids.reshape(-1)).tolist()
+                self.table.advise(uids)
+            fut = self.table._executor.submit(_advise_candidates)
+
+        # Keep NGramEmbedding._pending bounded to recent hints
+        self._pending = [e for e in self._pending if e["future"] is not None and not e["future"].done()][-3:]
+        self._pending.append({
+            "tok_prev": tok_curr,
+            "candidates": list(preds),
+            "history": cand_hist,
+            "future": fut,
+        })
+
     @override
     def forward(
         self,
@@ -417,9 +501,14 @@ class NGramEmbedding(Module):
         out_len = x.shape[1] - self.context_len
         ids = x if (x.device.type == "cpu" and x.dtype == torch.int64 and x.is_contiguous()) \
             else x.to("cpu", torch.int64).contiguous()
+        markov_on = _ple_markov_prefetch_enabled() and out_len == 1
+        if markov_on:
+            self._update_markov_from_ids(ids)
         bsz = ids.shape[0]
         H = self.num_heads
         out = self.table.lookup(ids, bsz * out_len * H, self._resolve, self._decode, self.device)
+        if markov_on and bsz == 1:
+            self.prefetch_markov(ids)
         target_dtype = out_dtype or self.out_dtype or torch.half
         out = out.view(bsz, out_len, H * self.head_dim)
         return out if out.dtype == target_dtype else out.to(target_dtype)

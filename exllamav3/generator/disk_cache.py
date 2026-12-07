@@ -1836,6 +1836,8 @@ class DiskPageCache:
         table = self.pages if kind == "page" else self.states
         meta = table.pop(phash)
         self.total_size -= meta["size"]
+        if kind == "page" and self.cpu_tier is not None:
+            self.cpu_tier.unmark_disk_synced(phash)
         if kind == "state":
             if len(self._dropped_fifo) >= _DROPPED_STATES_CAP:
                 self._dropped_states.pop(self._dropped_fifo.popleft(), None)
@@ -2172,6 +2174,8 @@ class DiskPageCache:
         os.replace(tmp, path)
         actual = os.path.getsize(path)
         with self._lock:
+            if self.cpu_tier is not None:
+                self.cpu_tier.mark_disk_synced(phash)
             self.pending_pages.discard(phash)
             stamp = self._stamp()
             old = self.pages.get(phash)
@@ -2377,6 +2381,8 @@ class DiskPageCache:
         os.pwritev(self._seg_wfd, [buf.view[:rec_len]], off)
         self._seg_w_off += rec_len
         with self._lock:
+            if self.cpu_tier is not None:
+                self.cpu_tier.mark_disk_synced(phash)
             self.pending_pages.discard(phash)
             stamp = self._stamp()
             self.pages[phash] = {"prev_hash": prev_hash, "size": size, "last_access": stamp}

@@ -1,6 +1,7 @@
 from __future__ import annotations
 import heapq
 import logging
+import os
 import threading
 import time
 import numpy as np
@@ -18,6 +19,14 @@ FLAG_LINE = 64
 FLAG_CELLS = FLAG_LINE // 4
 
 logger = logging.getLogger(__name__)
+
+
+def _xpool_reclaim_enabled() -> bool:
+    return os.environ.get("EXL3_XPOOL_RECLAIM", "0") != "0"
+
+
+def _dual_stream_dma_enabled() -> bool:
+    return os.environ.get("EXL3_DUAL_STREAM_DMA", "0") != "0"
 
 
 def _align(n: int, a: int) -> int:
@@ -146,6 +155,13 @@ class CPUPageCache:
         # move on the segment devices' streams, which orders them; a disk promotion writes the slab from a host
         # thread and has to wait for these first
         self.slot_events = {}
+        # Slots whose page image is confirmed flushed to disk (XPool reclaim candidates)
+        self.disk_synced: set[int] = set()
+        self._disk_sync_lock = threading.Lock()
+        # Per-device dedicated high-priority DMA streams and sync events for pinned->GPU restores
+        self._dma_streams: dict[int, torch.cuda.Stream] = {}
+        self._dma_pre_events: dict[int, torch.cuda.Event] = {}
+        self._dma_post_events: dict[int, torch.cuda.Event] = {}
         # Slots handed out so far. In TP mode this is the only record the main process keeps of them, since the
         # buffers themselves belong to the ranks
         self.num_slots = 0
@@ -265,8 +281,61 @@ class CPUPageCache:
         return self.num_slots - 1
 
 
+    def mark_disk_synced(self, phash: bytes):
+        """Mark the slot holding phash as flushed to disk."""
+        with self._disk_sync_lock:
+            e = self.entries.get(phash)
+            if e is not None:
+                e["disk_synced"] = True
+                self.disk_synced.add(e["slot"])
+
+    def unmark_disk_synced(self, phash: bytes):
+        """Clear disk-synced state for phash when dropped from the disk tier."""
+        with self._disk_sync_lock:
+            e = self.entries.get(phash)
+            if e is not None:
+                e["disk_synced"] = False
+                self.disk_synced.discard(e["slot"])
+
+    def _get_dma_stream(self, dev: torch.device):
+        idx = dev.index if dev.index is not None else torch.cuda.current_device()
+        s = self._dma_streams.get(idx)
+        if s is None:
+            s = torch.cuda.Stream(device = dev, priority = -1)
+            self._dma_streams[idx] = s
+            self._dma_pre_events[idx] = torch.cuda.Event()
+            self._dma_post_events[idx] = torch.cuda.Event()
+        return s, self._dma_pre_events[idx], self._dma_post_events[idx]
+
+    def _reclaim_disk_synced(self, protect: set | None) -> int | None:
+        if not self._order or self._order_pops >= self._order_rebuild:
+            self._build_order()
+        with self._disk_sync_lock:
+            has_synced = bool(self.disk_synced)
+        if not has_synced:
+            return None
+        for h in self._order:
+            if protect and h in protect:
+                continue
+            e = self.entries.get(h)
+            if e is None or self._busy(h, e):
+                continue
+            with self._disk_sync_lock:
+                if e.get("disk_synced") and e["slot"] in self.disk_synced:
+                    e = self.entries.pop(h, None)
+                    if e is not None:
+                        self.disk_synced.discard(e["slot"])
+                        self._order_pops += 1
+                        self.metrics["evictions"] += 1
+                        return e["slot"]
+        return None
+
     def _evict_one(self, protect: set | None):
         assert self.entries, "CPU page cache has no entries to evict (logic error)"
+        if _xpool_reclaim_enabled():
+            reclaimed = self._reclaim_disk_synced(protect)
+            if reclaimed is not None:
+                return reclaimed
         # Entries claimed by the allocation in progress (a restore protects every page of the chain it is
         # bringing back, hundreds of pages on a long prompt) are passed over and requeued; they are only
         # taken once every entry has been deferred, i.e. everything is protected. A deferral does not count
@@ -284,7 +353,10 @@ class CPUPageCache:
                 deferred += 1
                 continue
             self._order_pops += 1
-            e = self.entries.pop(h, None)
+            with self._disk_sync_lock:
+                e = self.entries.pop(h, None)
+                if e is not None:
+                    self.disk_synced.discard(e["slot"])
             if e is not None:
                 if self._busy(h, e):
                     # Everything is busy or protected and this slot's bytes are still in use: wait the
@@ -362,6 +434,8 @@ class CPUPageCache:
             self.metrics["dedup_hits"] += 1
             return
         slot = self._new_slot(protect)
+        with self._disk_sync_lock:
+            self.disk_synced.discard(slot)
         for v, (t, _, _, _) in zip(self.slot_views[slot] if self.segments else (), self.segments):
             v.copy_(t[page.page_index], non_blocking = True)
         if self.tp:
@@ -369,13 +443,18 @@ class CPUPageCache:
             for m, ids in self.tp_groups:
                 m.tp_cpu_cache_store(ids, slot, page.page_index)
         tokens = page.sequence.clone()
-        self.entries[page.phash] = {
-            "slot": slot,
-            "prev_hash": page.prev_hash,
-            "access_serial": serial,
-            "tokens": tokens,
-            "pending": None,
-        }
+        already_on_disk = self.disk_tier is not None and self.disk_tier.has_page(page.phash)
+        with self._disk_sync_lock:
+            self.entries[page.phash] = {
+                "slot": slot,
+                "prev_hash": page.prev_hash,
+                "access_serial": serial,
+                "tokens": tokens,
+                "pending": None,
+                "disk_synced": already_on_disk,
+            }
+            if already_on_disk:
+                self.disk_synced.add(slot)
         self.metrics["pushes"] += 1
         if self.disk_tier is not None and persist:
             events = self._copy_events()
@@ -408,6 +487,8 @@ class CPUPageCache:
         if disk is None or not disk.has_page(phash):
             return None
         slot = self._new_slot(protect)
+        with self._disk_sync_lock:
+            self.disk_synced.discard(slot)
         self._promo_seq = (self._promo_seq + 1) & 0xFFFFFFFF
         e = {
             "slot": slot,
@@ -417,6 +498,7 @@ class CPUPageCache:
             "pending": threading.Event(),
             "failed": False,
             "from_disk": True,
+            "disk_synced": False,
             # Sequence the reader publishes in the slot's flag line when the bytes have landed, and the set
             # of devices whose current stream already waits on it. The line is per slot but only one
             # promotion occupies it at a time (a busy slot is passed over by eviction), so a rising sequence
@@ -431,6 +513,10 @@ class CPUPageCache:
                 e["failed"] = True
             else:
                 e["tokens"] = tokens
+                with self._disk_sync_lock:
+                    if self.entries.get(phash) is e:
+                        e["disk_synced"] = True
+                        self.disk_synced.add(slot)
             # Publish the bytes, then the flag that releases the waits on them. A failed read publishes too:
             # whatever the reader left in the slab is then copied to the pages that were gated on it, and
             # settle_restores leaves those pages to prefill instead of counting them as cached.
@@ -461,9 +547,11 @@ class CPUPageCache:
 
 
     def _drop_failed(self, phash: bytes, e: dict):
-        if self.entries.get(phash) is e:
-            del self.entries[phash]
-            self.free_slots.append(e["slot"])
+        with self._disk_sync_lock:
+            if self.entries.get(phash) is e:
+                del self.entries[phash]
+                self.disk_synced.discard(e["slot"])
+                self.free_slots.append(e["slot"])
         self.metrics["promotion_failures"] += 1
 
 
@@ -517,8 +605,33 @@ class CPUPageCache:
     def _issue_restore(self, e: dict, page_index: int):
         """Enqueue one slot's slab onto the cache page, then record the stream events the slot's next tenant
         has to wait for before it writes the slab again"""
-        for v, (t, _, _, _) in zip(self.slot_views[e["slot"]] if self.segments else (), self.segments):
-            t[page_index].copy_(v, non_blocking = True)
+        if self.segments:
+            views = self.slot_views[e["slot"]]
+            if _dual_stream_dma_enabled():
+                by_dev: dict[int, list] = {}
+                for v, (t, _, _, _) in zip(views, self.segments):
+                    d = t.device
+                    idx = d.index if d.index is not None else 0
+                    by_dev.setdefault(idx, []).append((v, t))
+                for idx, pairs in by_dev.items():
+                    dev = pairs[0][1].device
+                    with torch.cuda.device(dev):
+                        if torch.cuda.is_current_stream_capturing():
+                            for v, t in pairs:
+                                t[page_index].copy_(v, non_blocking = True)
+                        else:
+                            comp_stream = torch.cuda.current_stream(dev)
+                            dma_stream, pre_ev, post_ev = self._get_dma_stream(dev)
+                            pre_ev.record(comp_stream)
+                            dma_stream.wait_event(pre_ev)
+                            with torch.cuda.stream(dma_stream):
+                                for v, t in pairs:
+                                    t[page_index].copy_(v, non_blocking = True)
+                            post_ev.record(dma_stream)
+                            comp_stream.wait_event(post_ev)
+            else:
+                for v, (t, _, _, _) in zip(views, self.segments):
+                    t[page_index].copy_(v, non_blocking = True)
         for m, ids in self.tp_groups:
             m.tp_cpu_cache_fetch(ids, e["slot"], page_index)
         if self.disk_tier is not None:
@@ -608,9 +721,14 @@ class CPUPageCache:
         self.gate_ok = False
         self._gated.clear()
         self.segments = []
-        self.entries = {}
+        with self._disk_sync_lock:
+            self.entries = {}
+            self.disk_synced.clear()
         self.free_slots.clear()
         self.slot_events = {}
+        self._dma_streams.clear()
+        self._dma_pre_events.clear()
+        self._dma_post_events.clear()
         self.num_slots = 0
         self.pagetable = None
         self.disk_tier = None

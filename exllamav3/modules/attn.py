@@ -44,6 +44,28 @@ _qkv_slice_enable = QKV_SLICE
 _PG_LOG_EVERY = 8192      # seam visits per layer before an ATTN-GRAPH summary line
 _PG_WARMUPS = 2           # side-stream warmups before capture (matches the engine runner)
 _PG_MARGIN_COOLDOWN = 64  # rounds to wait after a vram-margin refusal before probing the driver
+_DEFAULT_GRAPH_BUCKETS = (8, 32, 64)
+
+
+def _parse_graph_buckets() -> tuple[bool, tuple[int, ...]]:
+    """Parse EXL3_GRAPH_BUCKETS (default 0/off) and optional EXL3_GRAPH_BUCKET_LIST."""
+    raw = os.environ.get("EXL3_GRAPH_BUCKETS", "0").strip()
+    if raw in ("", "0", "false", "False", "no", "off"):
+        return False, ()
+    list_raw = os.environ.get("EXL3_GRAPH_BUCKET_LIST", "").strip()
+    is_flag = raw in ("1", "true", "True", "yes", "on")
+    spec = list_raw if (is_flag and list_raw) else ("" if is_flag else raw)
+    if not spec:
+        return True, _DEFAULT_GRAPH_BUCKETS
+    buckets = tuple(sorted({int(x.strip()) for x in spec.split(",") if x.strip() and int(x.strip()) > 0}))
+    return (bool(buckets), buckets or _DEFAULT_GRAPH_BUCKETS)
+
+
+def _select_graph_bucket(rows: int, buckets: tuple[int, ...]) -> int | None:
+    return min((b for b in buckets if b >= rows), default = None)
+
+
+_GRAPH_BUCKETS_ENABLED, _GRAPH_BUCKETS = _parse_graph_buckets()
 
 
 def pg_pages_bucket(tokens: int, page_size: int = PAGE_SIZE) -> int:
@@ -59,7 +81,8 @@ def pg_pages_bucket(tokens: int, page_size: int = PAGE_SIZE) -> int:
 def pg_decline(*, flag_on: bool, inner: bool, bsz: int, seqlen: int, cached: bool,
                split_cache: bool, tp_reduce: bool, qsa: bool, sim_kvq: bool,
                non_causal_spans: bool, varlen: bool, positions_on_device: bool,
-               tuple_input: bool, fp16_contiguous: bool) -> str | None:
+               tuple_input: bool, fp16_contiguous: bool,
+               allow_batched: bool = False) -> str | None:
     """Shape/scope gate for the paged decode seam. Pure python so the CPU fixture drives every
     branch without CUDA or a model. Returns None when the round may reach admission, else the
     decline token. `inner` outranks every other check: it keeps the seam's own capture body from
@@ -72,7 +95,7 @@ def pg_decline(*, flag_on: bool, inner: bool, bsz: int, seqlen: int, cached: boo
         return "input-form"
     if seqlen != 1:
         return "multi-token"
-    if bsz != 1:
+    if bsz < 1 or (not allow_batched and bsz != 1):
         return "batched"            # padded rows would write K/V into live cache pages
     if not cached:
         return "uncached"
@@ -1102,6 +1125,8 @@ class Attention(Module):
         if self.full_gate or self.interleaved_gate: ext.mul_sigmoid_(o, g)
 
         o = self.project_o(o, bsz, seqlen, params)
+        if active_mask is not None:
+            o = o * active_mask.view(bsz, 1, 1).to(o.dtype)
         return o
 
 
@@ -1367,16 +1392,16 @@ class Attention(Module):
         """Graph seam for cached single-token decode through the paged attention path. Returns
         the graph output, or None to run the eager body unchanged. pg_decline names the scope;
         admission reuses the sliding arm's ledger: frequency filter, LRU cap, pre-capture VRAM
-        margin, park on capture failure. Capture identity is (pages bucket, cache instance):
-        the graph bakes the cache layer's kernel arguments and the block-table width, and a
-        context crossing into the next pages bucket is a new key. The nested-capture decline
-        keeps this seam from replaying inside an outer capture (whole-forward graph, drafter
-        graph): replay during capture is illegal, so while an outer lane wraps this block the
-        eager body is what gets recorded."""
+        margin, park on capture failure. Capture identity is (pages bucket, cache instance), or
+        (bucket_rows, bt_width, cache instance) when EXL3_GRAPH_BUCKETS=1. The nested-capture
+        decline keeps this seam from replaying inside an outer capture (whole-forward graph,
+        drafter graph): replay during capture is illegal, so while an outer lane wraps this
+        block the eager body is what gets recorded."""
         ip = self.config.infer_params
-        if not ip.inkling_attn_graph or params.get("_pg_inner"):
+        use_buckets = _GRAPH_BUCKETS_ENABLED
+        if (not ip.inkling_attn_graph and not use_buckets) or params.get("_pg_inner"):
             return None
-        cs_host = params.get("cache_seqlens")
+        cs_src = params.get("cache_seqlens")
         token = pg_decline(
             flag_on = True, inner = False, bsz = bsz, seqlen = seqlen,
             cached = params.get("cache") is not None, split_cache = self.has_split_cache,
@@ -1388,14 +1413,20 @@ class Attention(Module):
                                   or params.get("position_ids") is not None,
             tuple_input = isinstance(x, tuple),
             fp16_contiguous = isinstance(x, torch.Tensor) and x.dtype == torch.float16
-                              and x.is_contiguous())
+                              and x.is_contiguous(),
+            allow_batched = use_buckets)
         if token is not None:
             self._pg_record_decline(token)
             return None
-        if not isinstance(cs_host, torch.Tensor) or cs_host.device.type != "cpu" \
-                or not cs_host.numel():
+        if not use_buckets:
+            if not isinstance(cs_src, torch.Tensor) or cs_src.device.type != "cpu" \
+                    or not cs_src.numel():
+                self._pg_record_decline(
+                    "no-host-seqlens", "the capture bound needs a host copy of cache_seqlens")
+                return None
+        elif not isinstance(cs_src, torch.Tensor) or not cs_src.numel():
             self._pg_record_decline(
-                "no-host-seqlens", "the capture bound needs a host copy of cache_seqlens")
+                "no-seqlens", "bucketed capture needs cache_seqlens tensor")
             return None
         if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
             self._pg_record_decline("nested-capture")
@@ -1403,7 +1434,7 @@ class Attention(Module):
         st = self._pg_state()
         led = st["ledger"]
         led.cap = ip.inkling_attn_graph_max_graphs      # the dials are live: no reload needed
-        led.min_hits = ip.inkling_attn_graph_min_hits
+        led.min_hits = 1 if (use_buckets and not ip.inkling_attn_graph) else ip.inkling_attn_graph_min_hits
         if led.cap <= 0:
             self._pg_record_decline("cap", "inkling_attn_graph_max_graphs is 0")
             return None
@@ -1411,7 +1442,26 @@ class Attention(Module):
             self._pg_record_decline("failed",
                                     f"capture already failed on this layer: {st['failed']}")
             return None
-        key = (pg_pages_bucket(int(cs_host.max()) + 1), id(params["cache"]))
+
+        bt_src = params.get("block_table")
+        if use_buckets:
+            bucket_rows = _select_graph_bucket(bsz, _GRAPH_BUCKETS)
+            if bucket_rows is None:
+                self._pg_record_decline("above-buckets", f"{bsz} rows exceeds {_GRAPH_BUCKETS}")
+                return None
+            bt_cols = bt_src.shape[1] if isinstance(bt_src, torch.Tensor) and bt_src.ndim == 2 else 1
+            pages_b = (
+                pg_pages_bucket(int(cs_src.max()) + 1)
+                if cs_src.device.type == "cpu"
+                else pg_pages_bucket(max(1, int(bt_cols)) * PAGE_SIZE)
+            )
+            bt_width = max(pages_b, int(bt_cols))
+            key = (bucket_rows, bt_width, id(params["cache"]))
+        else:
+            bucket_rows = 1
+            bt_width = None
+            key = (pg_pages_bucket(int(cs_src.max()) + 1), id(params["cache"]))
+
         led.note(key)                                   # counted before any admission decision
         slot = led.hit(key)
         if slot is None:
@@ -1420,7 +1470,9 @@ class Attention(Module):
             if st["margin_wait"]:
                 st["margin_wait"] -= 1                  # a full card stays full; skip the probe
                 return None
-            need = st["pool_bytes"](1, key[0] * PAGE_SIZE, self.num_kv_heads, self.head_dim,
+            pool_rows = key[0] if use_buckets else 1
+            pool_pages = key[1] if use_buckets else key[0]
+            need = st["pool_bytes"](pool_rows, pool_pages * PAGE_SIZE, self.num_kv_heads, self.head_dim,
                                     self.num_q_heads)
             ok, free, reserve = st["margin_ok"](self.device, need)
             if not ok:
@@ -1430,46 +1482,118 @@ class Attention(Module):
                 self._pg_record_decline(
                     "vram-margin",
                     f"free {free / 2 ** 20:.0f} MiB < {reserve / 2 ** 20:.0f} MiB "
-                    f"(margin for a {need / 2 ** 20:.0f} MiB estimate at pages{key[0]})")
+                    f"(margin for a {need / 2 ** 20:.0f} MiB estimate at pages{pool_pages})")
                 return None
 
-            def pin(src):
-                if isinstance(src, torch.Tensor) and src.device.type == "cpu":
-                    return src.detach().clone().pin_memory()
-                return src
+            if use_buckets:
+                desc = {
+                    "active_rows": torch.empty((1,), dtype = torch.int32, device = self.device),
+                    "active_rows_host": torch.empty((1,), dtype = torch.int32, pin_memory = True),
+                    "cache_seqlens": torch.zeros((bucket_rows,), dtype = torch.int32, device = self.device),
+                    "block_table": torch.zeros((bucket_rows, bt_width), dtype = torch.int32, device = self.device),
+                    "row_ids": torch.arange(bucket_rows, dtype = torch.int32, device = self.device),
+                }
+                pos_src = params.get("positions")
+                pids_src = params.get("position_ids")
+                statics = {
+                    "x": torch.zeros((bucket_rows, seqlen, x.shape[-1]), dtype = x.dtype, device = self.device),
+                    "positions": (
+                        torch.zeros((bucket_rows,) + pos_src.shape[1:], dtype = pos_src.dtype, device = self.device)
+                        if isinstance(pos_src, torch.Tensor) and pos_src is not cs_src else None
+                    ),
+                    "position_ids": (
+                        torch.zeros((bucket_rows,) + pids_src.shape[1:], dtype = pids_src.dtype, device = self.device)
+                        if isinstance(pids_src, torch.Tensor) else None
+                    ),
+                }
+                params_stat = dict(params)
+                params_stat["cache_seqlens"] = desc["cache_seqlens"]
+                params_stat["block_table"] = desc["block_table"]
+                if pos_src is cs_src:
+                    params_stat["positions"] = desc["cache_seqlens"]
+                elif statics["positions"] is not None:
+                    params_stat["positions"] = statics["positions"]
+                if statics["position_ids"] is not None:
+                    params_stat["position_ids"] = statics["position_ids"]
+                params_stat["_active_rows_dev"] = desc["active_rows"]
+                params_stat["_bucket_row_ids"] = desc["row_ids"]
+                params_stat["_pg_inner"] = True
+                params_stat.pop("dev_cache", None)
+                slot = {"in": statics, "desc": desc, "params": params_stat, "graph": None, "out": None,
+                        "failed": None, "stats": {"capture": 0, "replay": 0, "eager": 0}}
+                evicted = led.admit(key, slot)
+                logger.warning(f"ATTN-GRAPH capture L{self.layer_idx:02d} paged "
+                               f"key=rows{key[0]}/pages{key[1]}/cache{key[2]:x} "
+                               f"hits={led.requests[key]} resident={len(led.resident)} cap={led.cap}"
+                               + (f" evicted=rows{evicted[0]}/pages{evicted[1]}" if evicted else ""))
+            else:
+                def pin(src):
+                    if isinstance(src, torch.Tensor) and src.device.type == "cpu":
+                        return src.detach().clone().pin_memory()
+                    return src
 
-            statics = {name: pin(params.get(name))
-                       for name in ("cache_seqlens", "block_table", "positions", "position_ids")}
-            statics["x"] = torch.zeros_like(x)
-            params_stat = dict(params)
-            for name in ("cache_seqlens", "block_table", "positions", "position_ids"):
-                if statics[name] is not None:
-                    params_stat[name] = statics[name]
-            params_stat["_pg_inner"] = True
-            params_stat.pop("dev_cache", None)
-            slot = {"in": statics, "params": params_stat, "graph": None, "out": None,
-                    "failed": None, "stats": {"capture": 0, "replay": 0, "eager": 0}}
-            evicted = led.admit(key, slot)
-            logger.warning(f"ATTN-GRAPH capture L{self.layer_idx:02d} paged "
-                           f"key=pages{key[0]}/cache{key[1]:x} "
-                           f"hits={led.requests[key]} resident={len(led.resident)} cap={led.cap}"
-                           + (f" evicted=pages{evicted[0]}" if evicted else ""))
+                statics = {name: pin(params.get(name))
+                           for name in ("cache_seqlens", "block_table", "positions", "position_ids")}
+                statics["x"] = torch.zeros_like(x)
+                params_stat = dict(params)
+                for name in ("cache_seqlens", "block_table", "positions", "position_ids"):
+                    if statics[name] is not None:
+                        params_stat[name] = statics[name]
+                params_stat["_pg_inner"] = True
+                params_stat.pop("dev_cache", None)
+                slot = {"in": statics, "params": params_stat, "graph": None, "out": None,
+                        "failed": None, "stats": {"capture": 0, "replay": 0, "eager": 0}}
+                evicted = led.admit(key, slot)
+                logger.warning(f"ATTN-GRAPH capture L{self.layer_idx:02d} paged "
+                               f"key=pages{key[0]}/cache{key[1]:x} "
+                               f"hits={led.requests[key]} resident={len(led.resident)} cap={led.cap}"
+                               + (f" evicted=pages{evicted[0]}" if evicted else ""))
+
         inn = slot["in"]
         try:
-            inn["x"].copy_(x)
-            for name, src in (("cache_seqlens", cs_host),
-                              ("block_table", params.get("block_table")),
-                              ("positions", params.get("positions")),
-                              ("position_ids", params.get("position_ids"))):
-                if isinstance(inn[name], torch.Tensor) and isinstance(src, torch.Tensor):
-                    n = min(inn[name].numel(), src.numel())
-                    inn[name].view(-1)[:n].copy_(src.reshape(-1)[:n])
+            if use_buckets:
+                desc = slot["desc"]
+                desc["active_rows_host"][0] = bsz
+                desc["active_rows"].copy_(desc["active_rows_host"], non_blocking = True)
+                inn["x"][:bsz].copy_(x[:bsz], non_blocking = True)
+                desc["cache_seqlens"][:bsz].copy_(cs_src[:bsz], non_blocking = True)
+                if isinstance(bt_src, torch.Tensor):
+                    w = min(bt_width, bt_src.shape[1])
+                    desc["block_table"][:bsz, :w].copy_(bt_src[:bsz, :w], non_blocking = True)
+                    if w < bt_width:
+                        desc["block_table"][:bsz, w:].zero_()
+                if bsz < bucket_rows:
+                    pad_n = bucket_rows - bsz
+                    inn["x"][bsz:].copy_(inn["x"][:1].expand(pad_n, -1, -1), non_blocking = True)
+                    desc["cache_seqlens"][bsz:].copy_(desc["cache_seqlens"][:1].expand(pad_n), non_blocking = True)
+                    desc["block_table"][bsz:].copy_(desc["block_table"][:1].expand(pad_n, -1), non_blocking = True)
+                pos_src = params.get("positions")
+                if inn.get("positions") is not None and isinstance(pos_src, torch.Tensor):
+                    inn["positions"][:bsz].copy_(pos_src[:bsz], non_blocking = True)
+                    if bsz < bucket_rows:
+                        inn["positions"][bsz:].copy_(inn["positions"][:1].expand((bucket_rows - bsz,) + pos_src.shape[1:]), non_blocking = True)
+                pids_src = params.get("position_ids")
+                if inn.get("position_ids") is not None and isinstance(pids_src, torch.Tensor):
+                    inn["position_ids"][:bsz].copy_(pids_src[:bsz], non_blocking = True)
+                    if bsz < bucket_rows:
+                        inn["position_ids"][bsz:].copy_(inn["position_ids"][:1].expand((bucket_rows - bsz,) + pids_src.shape[1:]), non_blocking = True)
+            else:
+                inn["x"].copy_(x)
+                for name, src in (("cache_seqlens", cs_src),
+                                  ("block_table", bt_src),
+                                  ("positions", params.get("positions")),
+                                  ("position_ids", params.get("position_ids"))):
+                    if isinstance(inn[name], torch.Tensor) and isinstance(src, torch.Tensor):
+                        n = min(inn[name].numel(), src.numel())
+                        inn[name].view(-1)[:n].copy_(src.reshape(-1)[:n])
         except RuntimeError as err:
             self._pg_record_decline("shape-drift", f"static refill rejected the round: {err}")
             return None
         ps = slot["params"]
         ps.pop("dev_cache", None)
-        out = self._pg_round(slot, key, lambda p: self.decode_flash_attn(inn["x"], 1, 1, p), ps)
+        out = self._pg_round(slot, key, lambda p: self.decode_flash_attn(inn["x"], bucket_rows, seqlen, p), ps)
+        if use_buckets and out is not None and bsz < bucket_rows:
+            out = out[:bsz]
         st["visits"] += 1
         if st["visits"] >= _PG_LOG_EVERY:
             st["visits"] = 0
@@ -1485,7 +1609,10 @@ class Attention(Module):
         tal = st["ledger"].tally()
         declines = "|".join(f"{k}:{v}" for k, v in sorted(tal["declines"].items())) or "-"
         busy = sorted(tal["requests"].items(), key = lambda kv: (-kv[1], str(kv[0])))[:6]
-        requests = "|".join(f"pages{k[0]}/{k[1]:x}:{n}" for k, n in busy) or "-"
+        requests = "|".join(
+            (f"rows{k[0]}/pages{k[1]}/{k[2]:x}:{n}" if len(k) == 3 else f"pages{k[0]}/{k[1]:x}:{n}")
+            for k, n in busy
+        ) or "-"
         line = (f"ATTN-GRAPH summary L{self.layer_idx:02d} paged resident={tal['resident']} "
                 f"cap={tal['cap']} min_hits={tal['min_hits']} waiting={tal['waiting']} "
                 f"captures={tal['captures']} replays={tal['replays']} eager={tal['eager']} "
@@ -1534,6 +1661,7 @@ class Attention(Module):
         # into the slot kernels, so non-causal callers like the DFlash draft graph too)
         if (
             _bc_attn_enable and non_causal_spans is None and
+            not params.get("_pg_inner") and
             _bc_slot_ok(bsz, seqlen)
         ):
             o = self.bc_attn_step(x, cache, params, block_table, cache_seqlens,
@@ -1578,6 +1706,17 @@ class Attention(Module):
             sq_ca = simulate_kv_quant[2] if len(simulate_kv_quant) > 2 else 0.0
             _sim_kvq_inplace(k, simulate_kv_quant[0], sq_ca)
             _sim_kvq_inplace(v, simulate_kv_quant[1], sq_ca)
+
+        active_rows_dev = params.get("_active_rows_dev")
+        active_mask = None
+        if active_rows_dev is not None:
+            row_ids = params.get("_bucket_row_ids")
+            if row_ids is None or row_ids.shape[0] != bsz:
+                row_ids = torch.arange(bsz, dtype = torch.int32, device = k.device)
+            active_mask = row_ids < active_rows_dev
+            mask_kv = active_mask.view(bsz, 1, 1, 1)
+            k = torch.where(mask_kv, k, k[:1])
+            v = torch.where(mask_kv, v, v[:1])
 
         if qsa_sparse:
             qsa_layer.update_kv_direct(cache_seqlens, block_table, k, v, seqlen)

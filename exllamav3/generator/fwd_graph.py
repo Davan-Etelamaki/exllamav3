@@ -30,6 +30,31 @@ _MAX_GRAPHS = int(os.environ.get("EXL3_FWD_GRAPH_MAX_GRAPHS", "8"))
 _POOL_ESTIMATE_MIB = int(os.environ.get("EXL3_FWD_GRAPH_POOL_ESTIMATE_MIB", "64"))
 _MARGIN_MIB = int(os.environ.get("EXL3_FWD_GRAPH_MARGIN_MIB",
                                  str(2 * _POOL_ESTIMATE_MIB + 32)))
+DEFAULT_GRAPH_BUCKETS = (8, 32, 64)
+
+
+def parse_graph_buckets(raw: str | None = None, list_raw: str | None = None) -> tuple[bool, tuple[int, ...]]:
+    """Parse EXL3_GRAPH_BUCKETS (default 0/off) and optional EXL3_GRAPH_BUCKET_LIST."""
+    if raw is None:
+        raw = os.environ.get("EXL3_GRAPH_BUCKETS", "0").strip()
+    if raw in ("", "0", "false", "False", "no", "off"):
+        return False, ()
+    if list_raw is None:
+        list_raw = os.environ.get("EXL3_GRAPH_BUCKET_LIST", "").strip()
+    is_flag = raw in ("1", "true", "True", "yes", "on")
+    spec = list_raw if (is_flag and list_raw) else ("" if is_flag else raw)
+    if not spec:
+        return True, DEFAULT_GRAPH_BUCKETS
+    buckets = tuple(sorted({int(x.strip()) for x in spec.split(",") if x.strip() and int(x.strip()) > 0}))
+    return (bool(buckets), buckets or DEFAULT_GRAPH_BUCKETS)
+
+
+def select_graph_bucket(rows: int, buckets: tuple[int, ...]) -> int | None:
+    """Return smallest configured bucket >= rows, or None if rows exceeds all buckets."""
+    return min((b for b in buckets if b >= rows), default = None)
+
+
+_GRAPH_BUCKETS_ENABLED, _GRAPH_BUCKETS = parse_graph_buckets()
 # Capture-mode exemption of GatedDeltaNet from the eligibility veto.
 # Same env name as the forcing knob in modules/gated_delta_net.py: that module reads it to run
 # its torch path inside the capture window below (no nested graph, no host-side slot
@@ -225,11 +250,127 @@ class ForwardGraphRunner:
         self.enabled = _ENABLED
         self.graphs = OrderedDict()  # key -> (graph, static_out, static_exports, capture_mark);
                                      # insertion order doubles as the LRU order
+        self.descriptors = {}        # bucketed key -> fixed-address device descriptor slots
+        self.graph_buckets_enabled = _GRAPH_BUCKETS_ENABLED
+        self.graph_buckets = _GRAPH_BUCKETS
         self.disabled_reason = None
         self.stats = {"capture": 0, "replay": 0, "eager": 0, "decline_vram": 0, "evict": 0}
         self.recaptures = {}         # geometry family (key minus bucket) -> captures; >1 = a
                                      # bucket-crossing recapture (named by the RECAPTURE log line)
         self._decline_logged = False
+
+    def _infer_device(self, input_ids: torch.Tensor, params: dict) -> torch.device | None:
+        dev_cache = params.get("dev_cache")
+        if isinstance(dev_cache, dict):
+            for k in dev_cache:
+                if isinstance(k, tuple) and len(k) == 2 and isinstance(k[1], torch.device) and k[1].type == "cuda":
+                    return k[1]
+        if input_ids.is_cuda:
+            return input_ids.device
+        for name in ("cache_seqlens", "block_table", "positions", "position_ids"):
+            t = params.get(name)
+            if isinstance(t, torch.Tensor) and t.is_cuda:
+                return t.device
+        if torch.cuda.is_available():
+            return torch.device("cuda", torch.cuda.current_device())
+        return None
+
+    def _prepare_bucket_call(self, graph_key, rows: int, bucket_rows: int, forward_kwargs: dict, forward_fn):
+        """Allocate/update fixed-address device descriptor slots and return padded call kwargs."""
+        input_ids = forward_kwargs["input_ids"]
+        pk = forward_kwargs["params"]
+        src_cs = pk["cache_seqlens"]
+        src_bt = pk["block_table"]
+        src_pos = pk.get("positions")
+        src_pids = pk.get("position_ids")
+        dev = self._infer_device(input_ids, pk)
+        if dev is None:
+            return None
+
+        desc = self.descriptors.get(graph_key)
+        bt_cols = max(1, int(src_bt.shape[1]))
+        if desc is None or desc["bucket_rows"] != bucket_rows or desc["bt_cols"] != bt_cols or desc["device"] != dev:
+            desc = {
+                "device": dev,
+                "bucket_rows": bucket_rows,
+                "bt_cols": bt_cols,
+                "active_rows": torch.empty((1,), dtype = torch.int32, device = dev),
+                "active_rows_host": torch.empty((1,), dtype = torch.int32, pin_memory = True),
+                "cache_seqlens": torch.zeros((bucket_rows,), dtype = torch.int32, device = dev),
+                "block_table": torch.zeros((bucket_rows, bt_cols), dtype = torch.int32, device = dev),
+                "row_ids": torch.arange(bucket_rows, dtype = torch.int32, device = dev),
+                "input_ids": torch.zeros(
+                    (bucket_rows, input_ids.shape[1]),
+                    dtype = input_ids.dtype,
+                    device = input_ids.device,
+                    pin_memory = (input_ids.device.type == "cpu" and torch.cuda.is_available()),
+                ),
+                "positions": (
+                    torch.zeros((bucket_rows,) + src_pos.shape[1:], dtype = src_pos.dtype, device = dev)
+                    if isinstance(src_pos, torch.Tensor) and src_pos is not src_cs else None
+                ),
+                "position_ids": (
+                    torch.zeros((bucket_rows,) + src_pids.shape[1:], dtype = src_pids.dtype, device = dev)
+                    if isinstance(src_pids, torch.Tensor) else None
+                ),
+            }
+            self.descriptors[graph_key] = desc
+
+        desc["active_rows_host"][0] = rows
+        desc["active_rows"].copy_(desc["active_rows_host"], non_blocking = True)
+        desc["input_ids"][:rows].copy_(input_ids[:rows], non_blocking = True)
+        desc["cache_seqlens"][:rows].copy_(src_cs[:rows], non_blocking = True)
+        desc["block_table"][:rows, :bt_cols].copy_(src_bt[:rows, :bt_cols], non_blocking = True)
+        if rows < bucket_rows:
+            pad_n = bucket_rows - rows
+            desc["input_ids"][rows:].copy_(input_ids[:1].expand(pad_n, -1), non_blocking = True)
+            desc["cache_seqlens"][rows:].copy_(desc["cache_seqlens"][:1].expand(pad_n), non_blocking = True)
+            desc["block_table"][rows:, :bt_cols].copy_(desc["block_table"][:1, :bt_cols].expand(pad_n, -1), non_blocking = True)
+
+        if desc["positions"] is not None and isinstance(src_pos, torch.Tensor):
+            desc["positions"][:rows].copy_(src_pos[:rows], non_blocking = True)
+            if rows < bucket_rows:
+                desc["positions"][rows:].copy_(desc["positions"][:1].expand((bucket_rows - rows,) + src_pos.shape[1:]), non_blocking = True)
+        if desc["position_ids"] is not None and isinstance(src_pids, torch.Tensor):
+            desc["position_ids"][:rows].copy_(src_pids[:rows], non_blocking = True)
+            if rows < bucket_rows:
+                desc["position_ids"][rows:].copy_(desc["position_ids"][:1].expand((bucket_rows - rows,) + src_pids.shape[1:]), non_blocking = True)
+
+        # Keep CPU-embedding pinned staging coherent when rows < bucket_rows
+        if rows < bucket_rows and input_ids.device.type == "cpu":
+            model = getattr(forward_fn, "__self__", None)
+            mods = getattr(model, "fwd_modules", None) if model is not None else None
+            if mods:
+                for m, _, _ in mods:
+                    ps_map = getattr(m, "_pinned_staging", None)
+                    if isinstance(ps_map, dict) and ps_map:
+                        src_buf = ps_map.get(((rows, input_ids.shape[1], m.hidden_size), m.out_dtype or torch.float))
+                        if src_buf is None:
+                            for (shp, _dt), buf in ps_map.items():
+                                if len(shp) >= 2 and shp[0] == rows and shp[1] == input_ids.shape[1]:
+                                    src_buf = buf
+                                    dst_key = ((bucket_rows,) + shp[1:], _dt)
+                                    dst_buf = ps_map.get(dst_key)
+                                    if dst_buf is not None:
+                                        dst_buf[:rows].copy_(src_buf[:rows])
+                                        dst_buf[rows:].copy_(src_buf[:1].expand(bucket_rows - rows, *shp[1:]))
+                                    break
+
+        bucket_params = dict(pk)
+        bucket_params.pop("dev_cache", None)
+        bucket_params["cache_seqlens"] = desc["cache_seqlens"]
+        bucket_params["block_table"] = desc["block_table"]
+        if src_pos is src_cs:
+            bucket_params["positions"] = desc["cache_seqlens"]
+        elif desc["positions"] is not None:
+            bucket_params["positions"] = desc["positions"]
+        if desc["position_ids"] is not None:
+            bucket_params["position_ids"] = desc["position_ids"]
+        bucket_params["_active_rows_dev"] = desc["active_rows"]
+        bucket_params["_bucket_row_ids"] = desc["row_ids"]
+        bucket_params["_active_rows"] = rows
+        bucket_params["_bucket_rows"] = bucket_rows
+        return {"input_ids": desc["input_ids"], "params": bucket_params}
 
     def _capture_budget_ok(self) -> bool:
         # Margin gate before capture: refuse below _MARGIN_MIB of device-free
@@ -258,13 +399,36 @@ class ForwardGraphRunner:
         if not self.enabled or self.disabled_reason is not None:
             self.stats["eager"] += 1
             return forward_fn(**forward_kwargs)
+        orig_kwargs = forward_kwargs
+        orig_pk = orig_kwargs.get("params") if isinstance(orig_kwargs, dict) else None
+        active_rows = key[0]
+        bucket_rows = active_rows
+        bucketed = False
+        if (
+            self.graph_buckets_enabled
+            and isinstance(orig_pk, dict)
+            and not orig_pk.get("recurrent_states")
+            and isinstance(orig_kwargs.get("input_ids"), torch.Tensor)
+            and isinstance(orig_pk.get("cache_seqlens"), torch.Tensor)
+            and isinstance(orig_pk.get("block_table"), torch.Tensor)
+            and active_rows > 0
+        ):
+            sel = select_graph_bucket(active_rows, self.graph_buckets)
+            if sel is not None:
+                bucket_rows = sel
+                key = (bucket_rows,) + key[1:]
+                prep = self._prepare_bucket_call(key, active_rows, bucket_rows, orig_kwargs, forward_fn)
+                if prep is not None:
+                    forward_kwargs = prep
+                    bucketed = True
         entry = self.graphs.get(key)
         if entry is None:
             if not self._capture_budget_ok():
                 self.stats["eager"] += 1
-                return forward_fn(**forward_kwargs)
+                return forward_fn(**orig_kwargs)
             while len(self.graphs) >= _MAX_GRAPHS:  # LRU cap: one capture pool per bucket is
-                self.graphs.popitem(last=False)     # ~tens of MB; an unbounded set of shape
+                evicted_key, _ = self.graphs.popitem(last=False)  # ~tens of MB; an unbounded set of shape
+                self.descriptors.pop(evicted_key, None)
                 self.stats["evict"] += 1           # keys would leak pools across a long batch
             # Draft-export hygiene: params["export_states"] is the per-round tap
             # list the drafter consumes after this call (generator.py:2182 + 2365-2373; fence at
@@ -340,11 +504,18 @@ class ForwardGraphRunner:
                 # fully re-populated by the caller before the first replay
                 self.stats["eager"] += 1
                 out = forward_fn(**forward_kwargs)
+                if bucketed and active_rows < bucket_rows and isinstance(out, torch.Tensor):
+                    out = out[:active_rows]
                 if static_exports is not None and isinstance(es_now, list):
+                    trimmed_exports = (
+                        [t[:active_rows] if isinstance(t, torch.Tensor) and t.shape[0] == bucket_rows else t
+                         for t in static_exports]
+                        if (bucketed and active_rows < bucket_rows) else static_exports
+                    )
                     if es_mark is None:  # lazy list holds only the captured set
-                        es_now[:] = static_exports
+                        es_now[:] = trimmed_exports
                     else:
-                        es_now[es_mark:] = static_exports  # consumer sees the captured
+                        es_now[es_mark:] = trimmed_exports  # consumer sees the captured
                     # identical values, replay-stable references            set, identical values,
                                                            # replay-stable references
                 return out
@@ -366,7 +537,7 @@ class ForwardGraphRunner:
                 # with the attempt, pre-existing or lazy-born list alike
                 torch.cuda.synchronize()
                 self.stats["eager"] += 1
-                return forward_fn(**forward_kwargs)
+                return forward_fn(**orig_kwargs)
             finally:
                 # GDN graph-exempt: the capture window closes on EVERY path out of this
                 # attempt (captured, degraded, raised), so an ordinary eager round after a
@@ -379,14 +550,19 @@ class ForwardGraphRunner:
         if self.stats["replay"] == 0:  # positive control: replay path live
             logger.warning(f"[GS-MOEG-TEL] first REPLAY key rows={key[0]} draft={key[3]} — replay path live")
         if static_exports is not None:  # replay does not re-run the export appends:
-            pk = forward_kwargs.get("params")  # restore this round's tap references (the replay
+            pk = orig_pk  # restore this round's tap references (the replay
             if isinstance(pk, dict):           # itself rewrites their buffers in place)
                 es = pk.get("export_states")
+                trimmed_exports = (
+                    [t[:active_rows] if isinstance(t, torch.Tensor) and t.shape[0] == bucket_rows else t
+                     for t in static_exports]
+                    if (bucketed and active_rows < bucket_rows) else static_exports
+                )
                 if isinstance(es, list):
                     if cap_mark is None or len(es) < cap_mark:  # fresh/lazy params:
-                        es[:] = static_exports                    # the whole live list is replaced
+                        es[:] = trimmed_exports                    # the whole live list is replaced
                     else:
-                        es[cap_mark:] = static_exports
+                        es[cap_mark:] = trimmed_exports
         g.replay()
         self.stats["replay"] += 1
-        return static_out.clone()
+        return (static_out[:active_rows] if bucketed and active_rows < bucket_rows else static_out).clone()

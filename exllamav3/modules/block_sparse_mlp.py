@@ -68,11 +68,32 @@ _RG_STATE = {"disabled": False}
 import logging
 logger = logging.getLogger(__name__)
 
+
+def _moe_conf_topk_enabled(top_k: int) -> bool:
+    return top_k > 6 and os.environ.get("EXL3_MOE_CONF_TOPK", "0") != "0"
+
+
+def _prune_conf_topk(routing_weights: torch.Tensor) -> torch.Tensor:
+    """Zero weights outside top-6 and renormalize for tokens whose top-6 weight mass meets threshold."""
+    thresh = float(os.environ.get("EXL3_MOE_CONF_THRESH", "0.92"))
+    w_f = routing_weights.float()
+    top6_vals, top6_idx = torch.topk(w_f, 6, dim = -1)
+    top6_sum = top6_vals.sum(dim = -1, keepdim = True)
+    total_sum = w_f.sum(dim = -1, keepdim = True)
+    prune_tok = (top6_sum >= thresh * total_sum) & (top6_sum > 0.0)
+    keep_mask = torch.zeros_like(w_f, dtype = torch.bool)
+    keep_mask.scatter_(1, top6_idx, True)
+    eff_keep = (~prune_tok) | keep_mask
+    scale = torch.where(prune_tok, total_sum / top6_sum.clamp_min(1e-20), torch.ones_like(total_sum))
+    return torch.where(eff_keep, w_f * scale, torch.zeros_like(w_f)).to(routing_weights.dtype)
+
+
 class _RoutingGraph:
-    def __init__(self, sel, w, num_tokens, top_k, E, first, device):
+    def __init__(self, sel, w, num_tokens, top_k, E, first, device, prune_zero: bool = False):
         self.sel_in = torch.empty_like(sel)
         self.w_in   = torch.empty_like(w)
         self.num_tokens, self.top_k, self.E, self.first = num_tokens, top_k, E, first
+        self.prune_zero = prune_zero
         s = torch.cuda.Stream()
         s.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(s):
@@ -89,9 +110,13 @@ class _RoutingGraph:
         E, first = self.E, self.first
         if first is None:
             local = self.sel_in
+            if self.prune_zero:
+                local = torch.where(self.w_in != 0, local, torch.full_like(local, E))
         else:
             local = self.sel_in - first
             valid = (local >= 0) & (local < E)
+            if self.prune_zero:
+                valid = valid & (self.w_in != 0)
             local = torch.where(valid, local, torch.full_like(local, E))
         order = local.argsort()
         # Capture-safe token index. buffered_interleaved_arange keeps a CPU-side master and
@@ -1224,6 +1249,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 self.bc_routable = self._bc_route_arm()
             if (
                 self.bc_routable and not self.cpu_offload and self.cpu_split_first is None and
+                not _moe_conf_topk_enabled(self.num_experts_per_tok) and
                 not (params.get("activate_all_experts") or params.get("autosplit_measure") or
                      params.get("tp_warmup") or "capture_sens" in params)
             ):
@@ -1252,6 +1278,8 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
 
         if self.routing_gate is not None:
             selected_experts, routing_weights = self.routing_fn(bsz, self.routing_cfg, z, params)
+            if _moe_conf_topk_enabled(selected_experts.shape[1]) and not params.get("activate_all_experts"):
+                routing_weights = _prune_conf_topk(routing_weights)
             if params.get("activate_all_experts") and "capture_qmaps" in params:
                 selected_experts, routing_weights = \
                     self.capture_pass_experts(selected_experts, routing_weights, params["capture_qmaps"])
@@ -1331,12 +1359,19 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         # (folded back in by cpu_split_combine); whole-layer offload replaces the routed sum
         cpu_partial = None
         cpu_pending = None
+        conf_pruned = _moe_conf_topk_enabled(selected_experts.shape[1]) and not params.get("activate_all_experts")
         if self.cpu_split_first is not None and not params.get("autosplit_measure"):
-            cpu_partial, cpu_pending = self.cpu_split_submit(y, bsz, selected_experts, routing_weights)
+            sel_split = selected_experts
+            if conf_pruned and self._split_map is None:
+                sel_split = torch.where(routing_weights != 0, selected_experts, selected_experts.new_full((), -1))
+            cpu_partial, cpu_pending = self.cpu_split_submit(y, bsz, sel_split, routing_weights)
 
         if self.cpu_offload:
+            sel_offload = selected_experts
+            if conf_pruned:
+                sel_offload = torch.where(routing_weights != 0, selected_experts, selected_experts.new_full((), -1))
             final_hidden_states, cpu_pending = self.cpu_offload_issue(
-                eshape, y, selected_experts, routing_weights, params)
+                eshape, y, sel_offload, routing_weights, params)
 
         # Empty slice
         elif self.intermediate_size == 0 or self.num_local_experts == 0:
@@ -1405,7 +1440,8 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                     self.fused_mode_buffers is not None and A_rt <= _RG_MAX_A
                 ):
                     _rgc = self.__dict__.setdefault("_route_graphs", {})
-                    _rgk = (A_rt, self.num_local_experts, self.routing_first)
+                    _prune_zero = _moe_conf_topk_enabled(top_k) and not params.get("activate_all_experts")
+                    _rgk = (A_rt, self.num_local_experts, self.routing_first, _prune_zero)
                     rg = _rgc.get(_rgk)
                     if rg is False:
                         rg = None
@@ -1413,7 +1449,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                         try:
                             _first = None if self.num_local_experts == self.num_experts else self.routing_first
                             rg = _RoutingGraph(flat_expert_global, flat_weight, num_tokens, top_k,
-                                               E, _first, y.device)
+                                               E, _first, y.device, prune_zero = _prune_zero)
                             _rgc[_rgk] = rg
                             while len(_rgc) > _RG_MAX_CACHED:
                                 _rgc.pop(next(iter(_rgc)), None)
@@ -1445,9 +1481,15 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                     # CPU expert split), not only in the multi-device routing case
                     if self.num_local_experts == self.num_experts:
                         flat_expert_local = flat_expert_global
+                        if _moe_conf_topk_enabled(top_k) and not params.get("activate_all_experts"):
+                            flat_expert_local = torch.where(
+                                flat_weight != 0, flat_expert_local, torch.full_like(flat_expert_local, E)
+                            )
                     else:
                         flat_expert_local = flat_expert_global - self.routing_first
                         valid = (flat_expert_local >= 0) & (flat_expert_local < E)
+                        if _moe_conf_topk_enabled(top_k) and not params.get("activate_all_experts"):
+                            valid = valid & (flat_weight != 0)
                         flat_expert_local = torch.where(valid, flat_expert_local, torch.full_like(flat_expert_local, E))
 
                     # Group once by local expert id (including sentinel for expert-P mode)

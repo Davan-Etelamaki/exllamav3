@@ -132,6 +132,21 @@ class PairedState:
     def checkpoint_size(self) -> int:
         return sum(s.checkpoint_size for s in self.components)
 
+    def stage_begin(self):
+        """Snapshot Base state to Stage on the target side before a speculative pass."""
+        if self.target is not None and hasattr(self.target, "stage_begin"):
+            self.target.stage_begin()
+
+    def stage_commit(self, n_accepted: int):
+        """Promote accepted tokens from Stage into Base on the target side."""
+        if self.target is not None and hasattr(self.target, "stage_commit"):
+            self.target.stage_commit(n_accepted)
+
+    def stage_discard(self):
+        """Drop ephemeral Stage state on the target side in O(1)."""
+        if self.target is not None and hasattr(self.target, "stage_discard"):
+            self.target.stage_discard()
+
     def rewind(self, num_tokens: int):
         """Settle the target side after a speculative pass, or correct its position after a prefill
         overshoot (see the class note)"""

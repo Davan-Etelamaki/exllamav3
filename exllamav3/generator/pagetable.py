@@ -36,6 +36,10 @@ def _randomhash():
 tensor_hash_checksum = _tensor_blake2b_checksum
 random_hash = _randomhash
 
+def _cow_snapshots_enabled() -> bool:
+    return os.environ.get("EXL3_COW_SNAPSHOTS", "0") != "0"
+
+
 def is_content_hash(h: bytes) -> bool:
     # Random (placeholder) hashes are counter values whose top eight bytes stay zero; a blake2b content
     # hash matches that pattern with vanishing probability
@@ -351,6 +355,12 @@ class PageTable:
         self.referenced_pages = {}
         self.unreferenced_pages = {}
         self.all_pages = []
+        self._snapshots = {}
+        self._next_snapshot_id = 1
+        self._snapshot_page_refs = defaultdict(int)
+        self._snapshots: dict[int, dict] = {}
+        self._next_snapshot_id: int = 1
+        self._snapshot_page_refs: dict[int, int] = defaultdict(int)
         self.reset_page_table()
         self.last_defrag_serial = self.max_pages
 
@@ -702,6 +712,130 @@ class PageTable:
         for page in allocated_pages:
             page.sub_ref()
 
+    def _evict_next(self, protected_hashes: set | None = None) -> CachePage:
+        order = self.build_eviction_order(protected_hashes)
+        if not order:
+            raise RuntimeError("No unreferenced pages available for CoW allocation")
+        page = order.popleft()
+        self.evict(page, protected_hashes)
+        return page
+
+    def create_snapshot(self, job_or_seq) -> int | None:
+        """Pin prefix KV pages of a Job or Sequence into a copy-on-write snapshot."""
+        if not _cow_snapshots_enabled():
+            return None
+        seq = job_or_seq.sequences[0] if hasattr(job_or_seq, "sequences") else job_or_seq
+        if seq is None:
+            raise ValueError("create_snapshot requires a Job or Sequence")
+        pages = seq.allocated_pages or []
+        prefix_pages = []
+        tail_page = None
+        tail_kv = 0
+        tail_tokens = None
+        pinned_pages = []
+        for page in pages:
+            if page.kv_position == PAGE_SIZE:
+                prefix_pages.append(page)
+                pinned_pages.append(page)
+            elif page.kv_position > 0:
+                tail_page = page
+                tail_kv = page.kv_position
+                tail_tokens = page.sequence[:, :tail_kv].clone()
+                pinned_pages.append(page)
+                break
+            else:
+                break
+        for page in pinned_pages:
+            self.access_serial += 1
+            page.add_ref(self.access_serial)
+            self._snapshot_page_refs[page.page_index] += 1
+        kv_pos = len(prefix_pages) * PAGE_SIZE + tail_kv
+        hashes = [page.phash for page in pinned_pages]
+        snapshot_id = self._next_snapshot_id
+        self._next_snapshot_id += 1
+        self._snapshots[snapshot_id] = {
+            "prefix_pages": prefix_pages,
+            "tail_page": tail_page,
+            "tail_kv": tail_kv,
+            "tail_tokens": tail_tokens,
+            "pinned_pages": pinned_pages,
+            "page_ids": [page.page_index for page in pinned_pages],
+            "hashes": hashes,
+            "protected_hashes": set(hashes),
+            "kv_position": kv_pos,
+        }
+        return snapshot_id
+
+    def attach_snapshot(self, snapshot_id: int | None, seq, extra_pages: int = 0) -> bool:
+        """Attach a Sequence to a CoW snapshot, sharing prefix pages and allocating fresh tail pages."""
+        if not _cow_snapshots_enabled() or snapshot_id is None:
+            return False
+        snap = self._snapshots.get(snapshot_id)
+        if snap is None:
+            raise KeyError(f"Unknown snapshot_id: {snapshot_id}")
+        target_seq = seq.sequences[0] if hasattr(seq, "sequences") else seq
+        if target_seq.allocated_pages:
+            self.deallocate_pages(target_seq.allocated_pages)
+            target_seq.allocated_pages = []
+
+        new_allocated = []
+        for page in snap["prefix_pages"]:
+            self.access_serial += 1
+            page.add_ref(self.access_serial)
+            new_allocated.append(page)
+
+        if snap["tail_page"] is not None and snap["tail_kv"] > 0:
+            self.access_serial += 1
+            tail_copy = self._evict_next(snap["protected_hashes"])
+            tail_copy.add_ref_unique(self.access_serial)
+            if self.cache is not None and hasattr(self.cache, "copy_page"):
+                self.cache.copy_page(self.cache, snap["tail_page"].page_index, tail_copy.page_index, snap["tail_kv"])
+            draft_cache = getattr(self.generator, "draft_cache", None) if self.generator is not None else None
+            if draft_cache is not None and hasattr(draft_cache, "copy_page"):
+                draft_cache.copy_page(draft_cache, snap["tail_page"].page_index, tail_copy.page_index, snap["tail_kv"])
+            tail_copy.sequence[:, :snap["tail_kv"]].copy_(snap["tail_tokens"])
+            tail_copy.kv_position = snap["tail_kv"]
+            tail_copy.prev_hash = new_allocated[-1].phash if new_allocated else None
+            tail_copy.can_revert = False
+            new_allocated.append(tail_copy)
+
+        seq_pages_needed = 0
+        seq_ids = getattr(target_seq, "sequence_ids", None)
+        if seq_ids is not None and len(seq_ids) > snap["kv_position"]:
+            seq_pages_needed = max(0, (len(seq_ids) + PAGE_SIZE - 1) // PAGE_SIZE - len(new_allocated))
+        tail_pages = max(int(extra_pages), getattr(target_seq, "new_unique_pages", 0), seq_pages_needed)
+
+        for _ in range(tail_pages):
+            self.access_serial += 1
+            op = self._evict_next(snap["protected_hashes"])
+            op.add_ref_unique(self.access_serial)
+            prev = new_allocated[-1] if new_allocated else None
+            if prev is not None and prev.kv_position == PAGE_SIZE:
+                op.prev_hash = prev.phash
+            new_allocated.append(op)
+
+        target_seq.allocated_pages = new_allocated
+        target_seq.kv_position = snap["kv_position"]
+        target_seq.build_block_index_tensor()
+        return True
+
+    def release_snapshot(self, snapshot_id: int | None) -> bool:
+        """Release snapshot refcounts over its pinned KV page IDs."""
+        if not _cow_snapshots_enabled() or snapshot_id is None:
+            return False
+        snap = self._snapshots.pop(snapshot_id, None)
+        if snap is None:
+            return False
+        for page in snap["pinned_pages"]:
+            idx = page.page_index
+            cnt = self._snapshot_page_refs.get(idx, 0) - 1
+            if cnt <= 0:
+                self._snapshot_page_refs.pop(idx, None)
+            else:
+                self._snapshot_page_refs[idx] = cnt
+            page.sub_ref()
+        return True
+
 
     def num_unreferenced_pages(self):
         return len(self.unreferenced_pages)
@@ -851,7 +985,8 @@ class PageTable:
                     refcounts[page.page_index] += 1
 
         for page in self.all_pages:
-            p_assert(page.ref_count == refcounts[page.page_index])
+            snap_refs = self._snapshot_page_refs.get(page.page_index, 0)
+            p_assert(page.ref_count == refcounts[page.page_index] + snap_refs)
 
         # Check that all hashes are unique
         hashes = set()
@@ -880,7 +1015,7 @@ class PageTable:
 
     def defrag(self, debug = False):
 
-        if not self.generator.enable_defrag:
+        if not self.generator.enable_defrag or self._snapshots:
             return
 
         # Defragment once job queue is empty and all pages have been touched at least once

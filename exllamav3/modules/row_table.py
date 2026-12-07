@@ -1,5 +1,7 @@
 from __future__ import annotations
+import heapq
 import os
+import threading
 from concurrent.futures import ThreadPoolExecutor
 import torch
 from ..loader.safetensors import DiskTensorHandle
@@ -29,6 +31,17 @@ MAX_PIN_SETS = 2            # staging sets: one with the last forward's uploads 
 INLINE_MAX_ROWS = 16        # rows of a table that gets read-ahead hints, below which a gather reads in line
 
 
+def _ple_hot_rows() -> int:
+    try:
+        return max(0, int(os.environ.get("EXL3_PLE_HOT_ROWS", "0")))
+    except ValueError:
+        return 0
+
+
+def _dual_stream_dma_enabled() -> bool:
+    return os.environ.get("EXL3_DUAL_STREAM_DMA", "0") != "0"
+
+
 class _PinSet:
     """Pinned staging buffers for one resolve + gather: unique row ids, the inverse map, the
     per-row head index and the stored rows. `held` while a queued prefetch or a running lookup
@@ -42,6 +55,7 @@ class _PinSet:
         self.event = None
         self.held = False
         self.identity_heads = False
+        self._hot_meta = None
 
     def grow(self, n: int, row_words: int, row_dtype: torch.dtype):
         if self.uids is None or self.uids.numel() < n or self.packed.shape[1] != row_words \
@@ -75,6 +89,18 @@ class RowTable:
         self._executor = None
         self.prefetch_stats = {"hit": 0, "miss": 0, "retired": 0}
         self.hinted = False         # the user announces rows ahead of their lookup (advise())
+        self._hot_lock = threading.Lock()
+        self._hot_cap = 0
+        self._hot_device = None
+        self._hot_vram = None
+        self._hot_map: dict[int, int] = {}
+        self._hot_slots_uid: list[int] = []
+        self._hot_freq: dict[int, int] = {}
+        self._hot_heap: list[tuple[int, int, int]] = []
+        self.hot_cache_stats = {"hit": 0, "miss": 0}
+        self._dma_streams: dict[int, torch.cuda.Stream] = {}
+        self._dma_pre_events: dict[int, torch.cuda.Event] = {}
+        self._dma_post_events: dict[int, torch.cuda.Event] = {}
 
     @staticmethod
     def find(stc, key: str, suffix: str) -> RowTable | None:
@@ -163,8 +189,114 @@ class RowTable:
             from ..util.memory import unlock_host_ranges
             unlock_host_ranges(self._locked)
             self._locked = []
+        with self._hot_lock:
+            self._hot_vram = None
+            self._hot_cap = 0
+            self._hot_device = None
+            self._hot_map.clear()
+            self._hot_slots_uid.clear()
+            self._hot_freq.clear()
+            self._hot_heap.clear()
+        self._dma_streams.clear()
+        self._dma_pre_events.clear()
+        self._dma_post_events.clear()
         self.stores = None
         self._pins = []
+
+    def _get_dma_stream(self, device: torch.device):
+        idx = device.index if device.index is not None else torch.cuda.current_device()
+        s = self._dma_streams.get(idx)
+        if s is None:
+            s = torch.cuda.Stream(device = device, priority = -1)
+            self._dma_streams[idx] = s
+            self._dma_pre_events[idx] = torch.cuda.Event()
+            self._dma_post_events[idx] = torch.cuda.Event()
+        return s, self._dma_pre_events[idx], self._dma_post_events[idx]
+
+    def _upload_to_device(self, tensor: torch.Tensor, device: torch.device) -> torch.Tensor:
+        if device.type != "cuda" or not _dual_stream_dma_enabled():
+            return tensor.to(device, non_blocking = True)
+        with torch.cuda.device(device):
+            if torch.cuda.is_current_stream_capturing():
+                return tensor.to(device, non_blocking = True)
+            comp_stream = torch.cuda.current_stream(device)
+            dma_stream, pre_ev, post_ev = self._get_dma_stream(device)
+            dst = torch.empty(tensor.shape, dtype = tensor.dtype, device = device)
+            pre_ev.record(comp_stream)
+            dma_stream.wait_event(pre_ev)
+            with torch.cuda.stream(dma_stream):
+                dst.copy_(tensor, non_blocking = True)
+            post_ev.record(dma_stream)
+            comp_stream.wait_event(post_ev)
+            return dst
+
+    def _ensure_hot_cache(self, device: torch.device, cap: int):
+        eff_cap = min(cap, self.num_rows) if self.num_rows > 0 else cap
+        if eff_cap <= 0 or self.row_words is None or self.row_dtype is None:
+            return
+        with self._hot_lock:
+            if self._hot_vram is not None and self._hot_cap == eff_cap and self._hot_device == device:
+                return
+            self._hot_cap = eff_cap
+            self._hot_device = device
+            self._hot_vram = torch.empty((eff_cap, self.row_words), dtype = self.row_dtype, device = device)
+            self._hot_map.clear()
+            self._hot_slots_uid = [-1] * eff_cap
+            self._hot_freq.clear()
+            self._hot_heap.clear()
+
+    def _update_hot_cache(self, uids_list: list[int], miss_idx: list[int], miss_dev: torch.Tensor):
+        with self._hot_lock:
+            if self._hot_vram is None or self._hot_cap <= 0:
+                return
+            for u in uids_list:
+                self._hot_freq[u] = self._hot_freq.get(u, 0) + 1
+            if miss_idx:
+                seen_miss = set()
+                promote_slots = []
+                promote_src = []
+                for mi, pos in enumerate(miss_idx):
+                    u = uids_list[pos]
+                    if u in seen_miss or u in self._hot_map:
+                        continue
+                    seen_miss.add(u)
+                    if len(self._hot_map) < self._hot_cap:
+                        slot = len(self._hot_map)
+                        self._hot_map[u] = slot
+                        self._hot_slots_uid[slot] = u
+                        heapq.heappush(self._hot_heap, (self._hot_freq[u], slot, u))
+                        promote_slots.append(slot)
+                        promote_src.append(mi)
+                    else:
+                        evict_slot = -1
+                        evict_freq = 0
+                        evict_uid = -1
+                        while self._hot_heap:
+                            f, s, old_u = self._hot_heap[0]
+                            if self._hot_slots_uid[s] != old_u:
+                                heapq.heappop(self._hot_heap)
+                                continue
+                            cur_f = self._hot_freq.get(old_u, 0)
+                            if cur_f != f:
+                                heapq.heapreplace(self._hot_heap, (cur_f, s, old_u))
+                                continue
+                            evict_slot, evict_freq, evict_uid = s, cur_f, old_u
+                            break
+                        if evict_slot >= 0 and self._hot_freq[u] > evict_freq:
+                            heapq.heappop(self._hot_heap)
+                            self._hot_map.pop(evict_uid, None)
+                            self._hot_map[u] = evict_slot
+                            self._hot_slots_uid[evict_slot] = u
+                            heapq.heappush(self._hot_heap, (self._hot_freq[u], evict_slot, u))
+                            promote_slots.append(evict_slot)
+                            promote_src.append(mi)
+                if promote_slots:
+                    dst_idx = torch.tensor(promote_slots, dtype = torch.long, device = miss_dev.device)
+                    src_idx = torch.tensor(promote_src, dtype = torch.long, device = miss_dev.device)
+                    self._hot_vram.index_copy_(0, dst_idx, miss_dev.index_select(0, src_idx))
+            max_freq_entries = max(self._hot_cap * 4, 65536)
+            if len(self._hot_freq) > max_freq_entries:
+                self._hot_freq = {u: self._hot_freq[u] for u in self._hot_map}
 
     def export(self, stc) -> dict:
         """
@@ -294,6 +426,23 @@ class RowTable:
             pin.event.synchronize()
         uids, in_order = resolve(ids, pin)
         U = uids.numel()
+        pin._hot_meta = None
+        if _ple_hot_rows() > 0 and U > 0:
+            uids_list = uids.tolist()
+            with self._hot_lock:
+                has_vram = self._hot_vram is not None and self._hot_cap > 0
+                slots = [self._hot_map.get(u, -1) for u in uids_list] if has_vram else None
+            if slots is not None:
+                hit_idx = [i for i, s in enumerate(slots) if s >= 0]
+                miss_idx = [i for i, s in enumerate(slots) if s < 0]
+                pin._hot_meta = (uids_list, slots, hit_idx, miss_idx)
+                if not miss_idx:
+                    return U, in_order
+                if hit_idx:
+                    self._gather_rows(uids[miss_idx], pin.packed[:len(miss_idx)])
+                    return U, in_order
+            else:
+                pin._hot_meta = (uids_list, None, None, None)
         self._gather_rows(uids, pin.packed[:U])
         return U, in_order
 
@@ -395,6 +544,7 @@ class RowTable:
             "U": U,
             "in_order": in_order,
             "handles": handles,
+            "uids": uids.tolist() if _ple_hot_rows() > 0 else None,
         }
 
     def prefetch(self, ids: torch.Tensor, n: int, resolve):
@@ -460,17 +610,72 @@ class RowTable:
             else:
                 self.prefetch_stats["miss"] += 1
                 pin = self._acquire_pin(n)
+        hot_cap = _ple_hot_rows()
+        if hot_cap > 0 and device.type == "cuda":
+            self._ensure_hot_cache(device, hot_cap)
         try:
             if dec_entry is not None:
                 for h in dec_entry["handles"]:
                     if h:
                         ext.ngram_gather_wait_cpu(h)
                 U, in_order = dec_entry["U"], dec_entry["in_order"]
+                hot_meta = (dec_entry.get("uids"), None, None, None) if hot_cap > 0 else None
             else:
                 U, in_order = entry["future"].result() if entry is not None else self._stage(ids, pin, resolve)
-            out = decode(pin.packed[:U].to(device, non_blocking = True), pin, U)
+                hot_meta = pin._hot_meta
+                pin._hot_meta = None
+
+            if hot_cap > 0 and device.type == "cuda" and self._hot_vram is not None and U > 0 and hot_meta is not None:
+                uids_list, slots, hit_idx, miss_idx = hot_meta
+                if slots is not None:
+                    # Verify resident slots were not displaced between _stage and lookup
+                    valid_hits = []
+                    invalid_pos = []
+                    with self._hot_lock:
+                        for i in hit_idx:
+                            s = slots[i]
+                            if 0 <= s < self._hot_cap and self._hot_slots_uid[s] == uids_list[i]:
+                                valid_hits.append(i)
+                            else:
+                                invalid_pos.append(i)
+                    if invalid_pos:
+                        # Gather displaced rows inline and append after staged misses
+                        old_m = len(miss_idx)
+                        extra_uids = torch.tensor([uids_list[i] for i in invalid_pos], dtype = torch.int64)
+                        self._gather_rows(extra_uids, pin.packed[old_m : old_m + len(invalid_pos)])
+                        miss_idx = miss_idx + invalid_pos
+                        hit_idx = valid_hits
+                    if not miss_idx:
+                        hit_slots_t = torch.tensor([slots[i] for i in hit_idx], dtype = torch.long, device = device)
+                        packed_dev = self._hot_vram.index_select(0, hit_slots_t)
+                        self.hot_cache_stats["hit"] += len(hit_idx)
+                        self._update_hot_cache(uids_list, [], packed_dev)
+                    else:
+                        M = len(miss_idx)
+                        miss_dev = self._upload_to_device(pin.packed[:M], device)
+                        if not hit_idx:
+                            packed_dev = miss_dev
+                        else:
+                            packed_dev = torch.empty((U, self.row_words), dtype = self.row_dtype, device = device)
+                            hit_pos_t = torch.tensor(hit_idx, dtype = torch.long, device = device)
+                            hit_slots_t = torch.tensor([slots[i] for i in hit_idx], dtype = torch.long, device = device)
+                            packed_dev.index_copy_(0, hit_pos_t, self._hot_vram.index_select(0, hit_slots_t))
+                            miss_pos_t = torch.tensor(miss_idx, dtype = torch.long, device = device)
+                            packed_dev.index_copy_(0, miss_pos_t, miss_dev)
+                        self.hot_cache_stats["hit"] += len(hit_idx)
+                        self.hot_cache_stats["miss"] += M
+                        self._update_hot_cache(uids_list, miss_idx, miss_dev)
+                else:
+                    packed_dev = self._upload_to_device(pin.packed[:U], device)
+                    if uids_list is not None:
+                        self.hot_cache_stats["miss"] += U
+                        self._update_hot_cache(uids_list, list(range(U)), packed_dev)
+            else:
+                packed_dev = self._upload_to_device(pin.packed[:U], device)
+
+            out = decode(packed_dev, pin, U)
             if not in_order:
-                out = out.index_select(0, pin.inverse[:n].to(device, non_blocking = True))
+                out = out.index_select(0, self._upload_to_device(pin.inverse[:n], device))
             elif not out.is_cuda:
                 out = out.clone()       # the decoded rows may still be the staging buffer itself
             if out.is_cuda and not synced:
@@ -478,6 +683,7 @@ class RowTable:
                     pin.event = torch.cuda.Event()
                 pin.event.record(torch.cuda.current_stream(out.device))
         except BaseException:
+            pin._hot_meta = None
             # a failed gather, upload or decode must not keep its staging set; an interrupted wait
             # leaves the set with its prefetch, whose worker may still be writing it
             if entry is not None and not entry["future"].done():

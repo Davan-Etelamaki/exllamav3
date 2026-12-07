@@ -76,6 +76,9 @@ def _capture_forces_eager() -> bool:
 _qkv_slice_enable = QKV_SLICE
 # EXL3_BC_GDN=0 disables the graph-captured decode paths (torch path only), for A/B testing
 _bc_gdn_enable = os.environ.get("EXL3_BC_GDN", "1") != "0"
+# EXL3_GDN_STAGED=1 separates committed Base conv/recurrent state from an ephemeral Stage buffer
+# during speculative passes so full discards drop Stage in O(1) without rewind replay kernels
+_GDN_STAGED = os.environ.get("EXL3_GDN_STAGED", "0") == "1"
 # Prefill projections (qkv, z, forget/beta gates) come out of the GEMM in fp16 rather than fp32.
 # EXL3_GDN_PROJ_FP32=1 restores fp32
 _proj_dtype = torch.float if os.environ.get("EXL3_GDN_PROJ_FP32", "0") != "0" else torch.half
@@ -142,11 +145,69 @@ def _rewind_layers(layers, slot: int, last_history: int, num_tokens: int,
         ext.batched_scan_replay(jobs, device_index, kind, nk, nv, dk, dv, state_half)
 
 
+def _snapshot_conv_layers(layers, slot: int):
+    """Copy committed Base conv window into Stage conv scratchpad for all GDN layers on one slot."""
+    conv_by_device = {}
+    for l in layers:
+        if isinstance(l, GDNLayerState):
+            device_index = l.__dict__.get("_dev_idx")
+            if device_index is None:
+                device_index = l.__dict__["_dev_idx"] = torch.device(l.device).index
+            cj = l.snapshot_conv_job(slot)
+            if cj is not None:
+                conv_by_device.setdefault(device_index, []).append(cj)
+    for device_index, jobs in conv_by_device.items():
+        ext.batched_conv_rewind(jobs, device_index)
+
+
+def _promote_staged_layers(layers, slot: int, last_history: int, num_tokens: int,
+                           spec_row: int | None, spec_shape: tuple | None, base_row: int, scratch_row: int):
+    """Promote accepted Stage conv window (and replay accepted scan prefix if partial) into Base."""
+    prefix = last_history + 1 - num_tokens if last_history > 0 else 0
+    replay = last_history > 0 and num_tokens > 0 and prefix >= 1
+    if replay:
+        assert spec_shape is not None and spec_row is not None, \
+            "GDN stage_commit: history was recorded but the pass staged no scan inputs to replay"
+    conv_by_device = {}
+    replay_by_key = {}
+    for l in layers:
+        if isinstance(l, GDNLayerState):
+            device_index = l.__dict__.get("_dev_idx")
+            if device_index is None:
+                device_index = l.__dict__["_dev_idx"] = torch.device(l.device).index
+            cj = l.promote_conv_job(slot, last_history, num_tokens)
+            if cj is not None:
+                conv_by_device.setdefault(device_index, []).append(cj)
+            if replay:
+                key = (device_index,) + l.scan_geometry()
+                replay_by_key.setdefault(key, []).append(
+                    l.replay_job(spec_row, prefix, spec_shape, base_row, scratch_row))
+        else:
+            l.rewind(slot, last_history, num_tokens)
+    for device_index, jobs in conv_by_device.items():
+        ext.batched_conv_rewind(jobs, device_index)
+    for (device_index, kind, nk, nv, dk, dv, state_half), jobs in replay_by_key.items():
+        ext.batched_scan_replay(jobs, device_index, kind, nk, nv, dk, dv, state_half)
+
+
 def mp_cache_recurrent_rewind(local_context: dict, cache_id: int, slot: int, last_history, num_tokens,
                               spec_row, spec_shape, base_row, scratch_row):
     recurrent_modules = local_context["recurrent_modules"]
     layers = [module.tp_recurrent_lookup[cache_id] for module in recurrent_modules]
     _rewind_layers(layers, slot, last_history, num_tokens, spec_row, spec_shape, base_row, scratch_row)
+
+
+def mp_cache_recurrent_stage_begin(local_context: dict, cache_id: int, slot: int):
+    recurrent_modules = local_context["recurrent_modules"]
+    layers = [module.tp_recurrent_lookup[cache_id] for module in recurrent_modules]
+    _snapshot_conv_layers(layers, slot)
+
+
+def mp_cache_recurrent_stage_commit(local_context: dict, cache_id: int, slot: int, last_history, num_tokens,
+                                    spec_row, spec_shape, base_row, scratch_row):
+    recurrent_modules = local_context["recurrent_modules"]
+    layers = [module.tp_recurrent_lookup[cache_id] for module in recurrent_modules]
+    _promote_staged_layers(layers, slot, last_history, num_tokens, spec_row, spec_shape, base_row, scratch_row)
 
 
 def mp_cache_recurrent_stash_gdn(local_context: dict, cache_id: int, cp_handle: int, slot: int, position: int, parity: int):
@@ -188,17 +249,21 @@ class GDNState:
         stashed: dict = None,
         test_state: bool = False,
         exported: bool = False,
+        staged: bool = False,
+        parity: int = 0,
     ):
         self.slot = slot
         self.position = position
         self.cache = cache
         self.last_history = 0
-        self.parity = 0
+        self.parity = parity
         # Batch row and (bsz, seqlen) of the last speculative pass: the staged scan inputs the
         # rewind replays are batch-indexed (set by advance_recurrent_states)
         self.spec_row = None
         self.spec_shape = None
         self.exported = exported
+        self._staged = staged
+        self._staged_base_pos = position if staged else None
 
         if not exported:
             assert test_state or position == 0 or stashed is not None, \
@@ -232,6 +297,64 @@ class GDNState:
         return 2 * self.slot + 1 - self.parity
 
 
+    def stage_begin(self):
+        """Snapshot committed Base conv state to Stage and route speculative writes to Stage."""
+        if not _GDN_STAGED or self._staged:
+            return
+        if not self.cache.model.loaded_tp:
+            _snapshot_conv_layers(self.cache.get_all_recurrent_layers().values(), self.slot)
+        else:
+            self.cache.model.tp_dispatch_all(mp_cache_recurrent_stage_begin, (id(self.cache), self.slot))
+        self._staged = True
+        self._staged_base_pos = self.position
+
+
+    def stage_commit(self, n_accepted: int):
+        """Promote `n_accepted` tokens from Stage into Base (or drop in O(1) when 0)."""
+        assert n_accepted >= 0, f"GDN stage_commit: negative n_accepted {n_accepted}"
+        if not _GDN_STAGED:
+            return
+        if n_accepted == 0:
+            self.stage_discard()
+            return
+        last_history = self.last_history
+        total = last_history + 1 if last_history > 0 else n_accepted
+        assert n_accepted <= total, \
+            f"GDN stage_commit: {n_accepted} accepted exceeds staged window {total}"
+        num_rejected = total - n_accepted
+        args = (self.slot, last_history, num_rejected, self.spec_row, self.spec_shape,
+                self.base_row(), self.scratch_row())
+        if not self.cache.model.loaded_tp:
+            _promote_staged_layers(self.cache.get_all_recurrent_layers().values(), *args)
+        else:
+            self.cache.model.tp_dispatch_all(mp_cache_recurrent_stage_commit, (id(self.cache),) + args)
+        self.parity = 1 - self.parity
+        if self._staged_base_pos is not None:
+            self.position = self._staged_base_pos + n_accepted
+        else:
+            self.position -= num_rejected
+        self._staged = False
+        self._staged_base_pos = None
+        self.last_history = 0
+        self.spec_row = None
+        self.spec_shape = None
+
+
+    def stage_discard(self):
+        """Drop ephemeral Stage state in O(1) without running rewind or replay kernels."""
+        if not _GDN_STAGED:
+            return
+        if self._staged_base_pos is not None:
+            self.position = self._staged_base_pos
+        elif self.last_history > 0:
+            self.position -= self.last_history + 1
+        self._staged = False
+        self._staged_base_pos = None
+        self.last_history = 0
+        self.spec_row = None
+        self.spec_shape = None
+
+
     def rewind(self, num_tokens: int):
         """Settle the state after the last forward pass, keeping its first (last_history + 1 -
         num_tokens) tokens. After a pass without history (no speculative tokens) this is a
@@ -239,6 +362,27 @@ class GDNState:
         state again"""
         assert num_tokens >= 0, f"GDN rewind: negative num_tokens {num_tokens}"
         last_history = self.last_history
+        if _GDN_STAGED:
+            if last_history > 0:
+                assert num_tokens <= last_history + 1, \
+                    f"GDN rewind: {num_tokens} tokens exceeds the recorded history of {last_history} (+1 full-discard)"
+                if num_tokens == last_history + 1:
+                    self.stage_discard()
+                else:
+                    self.stage_commit(last_history + 1 - num_tokens)
+                return
+            if self._staged:
+                if num_tokens > 0:
+                    self.stage_discard()
+                else:
+                    base_pos = self._staged_base_pos if self._staged_base_pos is not None else self.position
+                    self.stage_commit(max(0, self.position - base_pos))
+                return
+            self.position -= num_tokens
+            self.last_history = 0
+            self.spec_row = None
+            self.spec_shape = None
+            return
         if last_history > 0:
             # Chunked sub-rounds stage cap = last_history + 1 rows (1 lead + cap-1 columns);
             # a row that finished in an EARLIER sub-round commits nothing, so its full-window
@@ -325,11 +469,15 @@ class GDNState:
             slot = self.slot,
             position = self.position,
             exported = True,
+            staged = self._staged,
+            parity = self.parity,
         )
 
 
     def reset(self):
         self.position = 0
+        self._staged = False
+        self._staged_base_pos = None
 
 
 class GDNLayerState:
@@ -354,6 +502,9 @@ class GDNLayerState:
             (max_batch_size, module.fdim_qkv, module.conv_kernel_size + max_history),
             dtype = torch.bfloat16,
             device = "meta"
+        )
+        self.stage_conv_state = (
+            torch.empty_like(self.conv_state) if _GDN_STAGED else None
         )
         # The recurrent state is stored in fp16 (the cache's default for GDN and KDA layers) or in
         # fp32 (Cache(recurrent_dtype = torch.float); Mamba2 layers always). The scan kernels
@@ -408,7 +559,10 @@ class GDNLayerState:
 
 
     def _tensors(self):
-        return [self.conv_state, self.recurrent_state, self.spec_conv, self.spec_beta, self.spec_g]
+        tensors = [self.conv_state, self.recurrent_state, self.spec_conv, self.spec_beta, self.spec_g]
+        if self.stage_conv_state is not None:
+            tensors.append(self.stage_conv_state)
+        return tensors
 
 
     def storage_size(self):
@@ -417,6 +571,9 @@ class GDNLayerState:
 
     def alloc(self, device):
         self.conv_state = torch.empty_like(self.conv_state, device = device)
+        if self.stage_conv_state is not None:
+            self.stage_conv_state = torch.empty_like(self.stage_conv_state, device = device)
+            self.stage_conv_state.zero_()
         self.recurrent_state = torch.empty_like(self.recurrent_state, device = device)
         self.spec_conv = torch.empty_like(self.spec_conv, device = device)
         self.spec_beta = torch.empty_like(self.spec_beta, device = device)
@@ -433,6 +590,8 @@ class GDNLayerState:
 
     def free(self):
         self.conv_state = torch.empty_like(self.conv_state, device = "meta")
+        if self.stage_conv_state is not None:
+            self.stage_conv_state = torch.empty_like(self.stage_conv_state, device = "meta")
         self.recurrent_state = torch.empty_like(self.recurrent_state, device = "meta")
         self.spec_conv = torch.empty_like(self.spec_conv, device = "meta")
         self.spec_beta = torch.empty_like(self.spec_beta, device = "meta")
@@ -448,6 +607,8 @@ class GDNLayerState:
     def clear(self, idx: int):
         if self.device is not None:
             self.conv_state[idx].zero_()
+            if self.stage_conv_state is not None:
+                self.stage_conv_state[idx].zero_()
             self.recurrent_state[2 * idx : 2 * idx + 2].zero_()
 
 
@@ -544,6 +705,46 @@ class GDNLayerState:
             cs.shape[1],
             cdim,
             cs.stride(1),
+        )
+
+
+    def snapshot_conv_job(self, slot: int):
+        """Job copying committed Base conv window into Stage scratchpad."""
+        if self.stage_conv_state is None or self.device is None:
+            return None
+        cs = self.conv_state
+        scs = self.stage_conv_state
+        cdim = self.module.conv_kernel_size
+        es = cs.element_size()
+        return ext.ConvRewindJob(
+            cs.data_ptr() + slot * cs.stride(0) * es,
+            scs.data_ptr() + slot * scs.stride(0) * es,
+            cs.shape[1],
+            cdim,
+            cs.stride(1),
+        )
+
+
+    def promote_conv_job(self, slot: int, last_history: int, num_tokens: int):
+        """Job promoting accepted Stage conv window back into Base conv state."""
+        if self.stage_conv_state is None or self.device is None:
+            return None
+        cs = self.conv_state
+        scs = self.stage_conv_state
+        cdim = self.module.conv_kernel_size
+        es = cs.element_size()
+        src_off = 0
+        if last_history > 0:
+            assert 0 <= num_tokens <= last_history + 1, \
+                f"GDN conv promote: {num_tokens} tokens outside the recorded history of {last_history}"
+            p = scs.shape[-1] - num_tokens
+            src_off = (p - cdim) * scs.stride(2) * es
+        return ext.ConvRewindJob(
+            scs.data_ptr() + slot * scs.stride(0) * es + src_off,
+            cs.data_ptr() + slot * cs.stride(0) * es,
+            scs.shape[1],
+            cdim,
+            scs.stride(1),
         )
 
 
@@ -1387,6 +1588,24 @@ class GatedDeltaNet(Module):
             else:
                 rsl = rsg[0].cache.get_recurrent_layer(layer_instance)
             conv_state, recurrent_state = rsl.get_state_tensors()
+            if _GDN_STAGED and rsl.stage_conv_state is not None:
+                staged_explicit = any(getattr(r, "_staged", False) for r in rsg)
+                if save_history or staged_explicit:
+                    if not spec_step:
+                        cdim = self.conv_kernel_size
+                        for r in rsg:
+                            if not getattr(r, "_staged", False):
+                                rsl.stage_conv_state[r.slot, :, :cdim].copy_(
+                                    rsl.conv_state[r.slot, :, :cdim], non_blocking = True
+                                )
+                    conv_state = rsl.stage_conv_state
+                    if staged_explicit and not save_history:
+                        slots_scan_in = slots_scan
+                        slots_scan = torch.tensor(
+                            [2 * r.slot + 1 - getattr(r, "parity", 0) for r in rsg],
+                            dtype = torch.int32,
+                            device = self.device,
+                        )
             save_state = True
         else:
             recurrent_slots = slots_scan = slots_scan_in = None
@@ -1445,7 +1664,12 @@ class GatedDeltaNet(Module):
                 # hits its entry with zero reconfigure. Keys start at 1 (0 reserved for
                 # non-history). Allocator churn clears the map: a forced reconfigure is safe.
                 _bc_sk = self.__dict__.setdefault("_bc_stage_key", {})
-                _bc_sp = (rsl.spec_conv.data_ptr(), rsl.spec_beta.data_ptr(), rsl.spec_g.data_ptr())
+                _bc_sp = (
+                    rsl.spec_conv.data_ptr(),
+                    rsl.spec_beta.data_ptr(),
+                    rsl.spec_g.data_ptr(),
+                    conv_state.data_ptr() if _GDN_STAGED else 0,
+                )
                 sk = _bc_sk.get(_bc_sp)
                 if sk is None:
                     if len(_bc_sk) > 512:

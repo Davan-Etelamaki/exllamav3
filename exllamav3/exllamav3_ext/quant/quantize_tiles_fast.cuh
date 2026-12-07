@@ -26,6 +26,7 @@
 // Selected only when EXL3_FAST_QUANT=1 (default off) and the dense specializations are chosen
 // for the architecture; every other configuration runs the existing kernels unchanged.
 
+#include <type_traits>
 #include "quantize_tiles_optimized.cuh"
 
 // Identity marker for build read-back: strings exllamav3_ext*.so | grep EXL3_FAST_QUANT_ID
@@ -54,7 +55,7 @@ namespace qt_fast
 }
 
 template <int K, int cb>
-__global__ __launch_bounds__(qt_optimized_threads(K, cb), 1)
+__global__ __launch_bounds__(qt_optimized_threads(K, cb), K >= 3 ? 2 : 1)
 void quantize_tiles_fast_kernel
 (
     const float* __restrict__ input_tiles_ptr,
@@ -178,9 +179,9 @@ void quantize_tiles_fast_kernel
 
     auto forward = [&](int roll, int pre_state)
     {
-        for (int i = 0; i < L; ++i)
+        auto run_step = [&](int ri, auto is_first)
         {
-            int ri = ring(i, roll);
+            constexpr bool first_step = decltype(is_first)::value;
             half* t = temp_costs;
             temp_costs = temp_costs_inc;
             temp_costs_inc = t;
@@ -203,13 +204,16 @@ void quantize_tiles_fast_kernel
                     const int state0 = (k << Kr) | out_j;
                     half2 d = __hsub2(decode_pair(p0[j], p1[j], state0), w);
                     const int pred = (k << (16 - 2 * K)) | (out_j >> K);
-                    if (i == 0)
+                    if constexpr (first_step)
                     {
                         half2 err = __hmul2(d, d);
                         if (pre_state >= 0 && pred != pre_state) err = __half2half2(H_INF);
                         return err;
                     }
-                    return __hfma2(d, d, __half2half2(temp_costs_inc[pred]));
+                    else
+                    {
+                        return __hfma2(d, d, __half2half2(temp_costs_inc[pred]));
+                    }
                 };
 
                 half2 best[NP];
@@ -219,13 +223,15 @@ void quantize_tiles_fast_kernel
                 {
                     const int out_j = out + 2 * j;
                     half2 d = __hsub2(dec[j], w);
-                    if (i == 0)
+                    if constexpr (first_step)
                     {
                         best[j] = __hmul2(d, d);
                         if (pre_state >= 0 && (out_j >> K) != pre_state) best[j] = __half2half2(H_INF);
                     }
                     else
+                    {
                         best[j] = __hfma2(d, d, __half2half2(temp_costs_inc[out_j >> K]));
+                    }
                     best_k[j] = 0;
                 }
 
@@ -259,7 +265,11 @@ void quantize_tiles_fast_kernel
                 if (pre_state >= 0 || ri < L / 2) store_edges(ri, out, best_k);
             }
             __syncthreads();
-        }
+        };
+
+        run_step(ring(0, roll), std::true_type{});
+        for (int i = 1; i < L; ++i)
+            run_step(ring(i, roll), std::false_type{});
     };
 
     auto argmin_cost = [&]()

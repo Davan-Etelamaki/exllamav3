@@ -450,6 +450,11 @@ def _check_tensor(name: str, tensor: torch.Tensor, dtype: torch.dtype | None = t
         raise ValueError(f"{name} must be contiguous")
 
 
+def _cache_dtype_ok(tensor: torch.Tensor) -> bool:
+    f8 = getattr(torch, "float8_e4m3fn", None)
+    return tensor.dtype == torch.float16 or (f8 is not None and tensor.dtype == f8)
+
+
 def _prep_sinks(sinks: torch.Tensor | None, n_q_heads: int, dummy: torch.Tensor):
     """Validate a learned attention-sinks tensor (one logit per q head, gpt-oss style) and
     return (pointer arg, HAS_SINKS). The caller's dummy stands in when sinks are absent."""
@@ -1219,7 +1224,10 @@ def _nvfp4_dq_codes(codes, sc):
 @triton.jit
 def _nvfp4_load_kv(n4, scales, tok_rows, mask_n, kv_head,
                    BLOCK_N: tl.constexpr,
-                   n_kv_heads: tl.constexpr, head_dim: tl.constexpr, HD_PAD: tl.constexpr):
+                   n_kv_heads: tl.constexpr, head_dim: tl.constexpr, HD_PAD: tl.constexpr,
+                   page_size: tl.constexpr = 256,
+                   k_mean_ptr = None, kv_fp16_ptr = None, fp16_slot_ptr = None,
+                   HAS_K_MEAN: tl.constexpr = False, HAS_SEALKV_FP16: tl.constexpr = False):
     """(BLOCK_N, HD_PAD) f16 tile of one kv head's rows from NVFP4 packed pages: n4 is the packed
     uint8 tensor viewed as rows of n_kv_heads * head_dim/2 bytes, scales the per-16 E4M3 tensor
     viewed as rows of n_kv_heads * head_dim/16 bytes. tok_rows indexes physical rows (int32 or
@@ -1236,21 +1244,52 @@ def _nvfp4_load_kv(n4, scales, tok_rows, mask_n, kv_head,
     se = tl.reshape(tl.broadcast_to(s16[:, :, None], (BLOCK_N, HD_PAD // 16, 8)), (BLOCK_N, HD_PAD // 2))
     lo = _nvfp4_dq_codes(b & 15, se)
     hi = _nvfp4_dq_codes((b >> 4) & 15, se)
-    return tl.interleave(lo, hi)                         # (BLOCK_N, HD_PAD)
+    vals = tl.interleave(lo, hi)                         # (BLOCK_N, HD_PAD)
+    if HAS_K_MEAN or HAS_SEALKV_FP16:
+        phys_rows = tok_rows // page_size
+        cd = tl.arange(0, HD_PAD)
+        d_mask = cd < head_dim
+        if HAS_K_MEAN:
+            km = tl.load(k_mean_ptr + (phys_rows[:, None].to(tl.int64) * n_kv_heads + kv_head) * head_dim + cd[None, :],
+                         mask = mask_n[:, None] & d_mask[None, :], other = 0.0)
+            vals = (vals.to(tl.float32) + km.to(tl.float32)).to(tl.float16)
+        if HAS_SEALKV_FP16:
+            slots = tl.load(fp16_slot_ptr + phys_rows, mask = mask_n, other = -1)
+            is_fp16 = slots >= 0
+            page_off = tok_rows - phys_rows * page_size
+            fp16_tok = tl.where(is_fp16, slots.to(tl.int64), 0) * page_size + page_off
+            fp16_vals = tl.load(
+                kv_fp16_ptr + (fp16_tok[:, None] * n_kv_heads + kv_head) * head_dim + cd[None, :],
+                mask = mask_n[:, None] & is_fp16[:, None] & d_mask[None, :], other = 0.0,
+            )
+            vals = tl.where(is_fp16[:, None], fp16_vals, vals)
+    return vals
 
 
 @triton.jit
 def _nvfp4_load_kt(n4, scales, tok_rows, mask_n, kv_head,
                    BLOCK_N: tl.constexpr,
-                   n_kv_heads: tl.constexpr, head_dim: tl.constexpr, HD_PAD: tl.constexpr):
-    return tl.trans(_nvfp4_load_kv(n4, scales, tok_rows, mask_n, kv_head, BLOCK_N, n_kv_heads, head_dim, HD_PAD))
+                   n_kv_heads: tl.constexpr, head_dim: tl.constexpr, HD_PAD: tl.constexpr,
+                   page_size: tl.constexpr = 256,
+                   k_mean_ptr = None, k_fp16_ptr = None, fp16_slot_ptr = None,
+                   HAS_K_MEAN: tl.constexpr = False, HAS_SEALKV_FP16: tl.constexpr = False):
+    return tl.trans(_nvfp4_load_kv(
+        n4, scales, tok_rows, mask_n, kv_head, BLOCK_N, n_kv_heads, head_dim, HD_PAD,
+        page_size, k_mean_ptr, k_fp16_ptr, fp16_slot_ptr, HAS_K_MEAN, HAS_SEALKV_FP16,
+    ))
 
 
 @triton.jit
 def _nvfp4_load_v(n4, scales, tok_rows, mask_n, kv_head,
                   BLOCK_N: tl.constexpr,
-                   n_kv_heads: tl.constexpr, head_dim: tl.constexpr, HD_PAD: tl.constexpr):
-    return _nvfp4_load_kv(n4, scales, tok_rows, mask_n, kv_head, BLOCK_N, n_kv_heads, head_dim, HD_PAD)
+                  n_kv_heads: tl.constexpr, head_dim: tl.constexpr, HD_PAD: tl.constexpr,
+                  page_size: tl.constexpr = 256,
+                  v_fp16_ptr = None, fp16_slot_ptr = None,
+                  HAS_SEALKV_FP16: tl.constexpr = False):
+    return _nvfp4_load_kv(
+        n4, scales, tok_rows, mask_n, kv_head, BLOCK_N, n_kv_heads, head_dim, HD_PAD,
+        page_size, None, v_fp16_ptr, fp16_slot_ptr, False, HAS_SEALKV_FP16,
+    )
 
 
 @triton.jit
@@ -1298,6 +1337,12 @@ def _decode_split_body(
     NVFP4: tl.constexpr = False,  # True: k_cache/v_cache are NVFP4 packed uint8 planes (two E2M1
                                   # codes per byte, low nibble = even element) and k_scales/v_scales
                                   # the per-16 E4M3 scales; tiles dequant online via the lattice decoder
+    k_mean = None,
+    k_fp16 = None,
+    v_fp16 = None,
+    fp16_slot = None,
+    HAS_K_MEAN: tl.constexpr = False,
+    HAS_SEALKV_FP16: tl.constexpr = False,
 ):
     """Flash-decoding phase 1: one program per (batch, kv_head, row block, kv split). The rows of a
     kv head are its (query position, sibling q head) pairs packed densely (decode_row_layout), so a
@@ -1382,7 +1427,8 @@ def _decode_split_body(
             base_row = phys.to(tl.int64) * page_size + (n0 % page_size)
             if NVFP4:
                 k_tile = _nvfp4_load_kt(k_cache, k_scales, base_row + offs_n_base,
-                                        offs_n < n_end, kv_head, BLOCK_N, n_kv_heads, head_dim, HD_PAD)
+                                        offs_n < n_end, kv_head, BLOCK_N, n_kv_heads, head_dim, HD_PAD,
+                                        page_size, k_mean, k_fp16, fp16_slot, HAS_K_MEAN, HAS_SEALKV_FP16)
             elif QCK > 0:
                 k_tile = _qc_load_kt(
                     k_cache + base_row * (gpt * QCK),
@@ -1407,7 +1453,8 @@ def _decode_split_body(
             tok_rows = phys * page_size + page_off
             if NVFP4:
                 k_tile = _nvfp4_load_kt(k_cache, k_scales, tok_rows,
-                                        offs_n < n_end, kv_head, BLOCK_N, n_kv_heads, head_dim, HD_PAD)
+                                        offs_n < n_end, kv_head, BLOCK_N, n_kv_heads, head_dim, HD_PAD,
+                                        page_size, k_mean, k_fp16, fp16_slot, HAS_K_MEAN, HAS_SEALKV_FP16)
             elif QCK > 0:
                 k_tile = _qc_load_kt(k_cache, k_scales, tok_rows, kv_head, offs_d, offs_n < n_end, QCK, n_kv_heads, head_dim, HD_PAD)
             else:
@@ -1416,7 +1463,7 @@ def _decode_split_body(
                     k_tile = tl.load(k_ptrs, mask=(offs_n[None, :] < n_end) & d_mask[:, None], other=0.0)
                 else:
                     k_tile = tl.load(k_ptrs, mask=offs_n[None, :] < n_end, other=0.0)
-        scores = tl.dot(q_tile, k_tile)
+        scores = tl.dot(q_tile, k_tile.to(q_tile.dtype))
         if SOFTCAP > 0.0:
             scores = (2.0 / (1.0 + tl.exp2(scores * (-2.0 * qk_scale_log2e / SOFTCAP))) - 1.0) * (SOFTCAP * 1.4426950408889634)
         else:
@@ -1468,7 +1515,8 @@ def _decode_split_body(
         if page_size % BLOCK_N == 0:
             if NVFP4:
                 v_tile = _nvfp4_load_v(v_cache, v_scales, base_row + offs_n_base,
-                                       offs_n < n_end, kv_head, BLOCK_N, n_kv_heads, head_dim, HD_PAD)
+                                       offs_n < n_end, kv_head, BLOCK_N, n_kv_heads, head_dim, HD_PAD,
+                                       page_size, v_fp16, fp16_slot, HAS_SEALKV_FP16)
             elif QCV > 0:
                 v_tile = _qc_load_v(
                     v_cache + base_row * (gpt * QCV),
@@ -1485,7 +1533,8 @@ def _decode_split_body(
         else:
             if NVFP4:
                 v_tile = _nvfp4_load_v(v_cache, v_scales, tok_rows,
-                                       offs_n < n_end, kv_head, BLOCK_N, n_kv_heads, head_dim, HD_PAD)
+                                       offs_n < n_end, kv_head, BLOCK_N, n_kv_heads, head_dim, HD_PAD,
+                                       page_size, v_fp16, fp16_slot, HAS_SEALKV_FP16)
             elif QCV > 0:
                 v_tile = _qc_load_v(v_cache, v_scales, tok_rows, kv_head, offs_d, offs_n < n_end, QCV, n_kv_heads, head_dim, HD_PAD)
             else:
@@ -1495,6 +1544,7 @@ def _decode_split_body(
                 else:
                     v_tile = tl.load(v_ptrs, mask=offs_n[:, None] < n_end, other=0.0)
         acc *= alpha[:, None]
+        v_tile = v_tile.to(q_tile.dtype)
         acc = tl.dot(p.to(v_tile.dtype), v_tile, acc)
         m = m_new
         l = l_new
@@ -1683,9 +1733,16 @@ def _paged_attn_decode_split_kernel_nvfp4(
     HAS_SINKS: tl.constexpr,
     BLOCK_ROWS: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    k_mean = None,
+    k_fp16 = None,
+    v_fp16 = None,
+    fp16_slot = None,
+    HAS_K_MEAN: tl.constexpr = False,
+    HAS_SEALKV_FP16: tl.constexpr = False,
 ):
     _decode_split_body(
         q, k_cache, v_cache, block_table, cache_seqlens, out, partial_o, partial_ml, k_scales, v_scales, h32, split_len, num_pages_per_seq, num_splits, sinks, q, q, QCK, QCV, q_len, kv_append_len, n_q_heads, n_kv_heads, page_size, head_dim, HD_PAD, scale, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, SOFTCAP, FINAL, HAS_SINKS, BLOCK_ROWS, BLOCK_N, False, 0, 0, 16, 16, True,
+        k_mean, k_fp16, v_fp16, fp16_slot, HAS_K_MEAN, HAS_SEALKV_FP16,
     )
 
 
@@ -1731,9 +1788,16 @@ def _paged_attn_decode_split_kernel_pq_nvfp4(
     D_REL: tl.constexpr,
     D_REL_PAD: tl.constexpr,
     T_W: tl.constexpr,
+    k_mean = None,
+    k_fp16 = None,
+    v_fp16 = None,
+    fp16_slot = None,
+    HAS_K_MEAN: tl.constexpr = False,
+    HAS_SEALKV_FP16: tl.constexpr = False,
 ):
     _decode_split_body(
         q, k_cache, v_cache, block_table, cache_seqlens, out, partial_o, partial_ml, k_scales, v_scales, h32, split_len, num_pages_per_seq, num_splits, sinks, rel, rel_bank, QCK, QCV, q_len, kv_append_len, n_q_heads, n_kv_heads, page_size, head_dim, HD_PAD, scale, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, SOFTCAP, FINAL, HAS_SINKS, BLOCK_ROWS, BLOCK_N, SINK_ROWS, REL_EXTENT, D_REL, D_REL_PAD, T_W, True,
+        k_mean, k_fp16, v_fp16, fp16_slot, HAS_K_MEAN, HAS_SEALKV_FP16,
     )
 
 
@@ -2001,6 +2065,8 @@ def paged_attn_triton_decode(
     k_scales: torch.Tensor | None = None, # NVFP4: per-16 E4M3 scale plane for K (nvfp4=True only)
     v_scales: torch.Tensor | None = None, # NVFP4 companion of k_scales
     nvfp4: bool = False,                  # True: k_cache/v_cache are packed uint8 NVFP4 planes
+    k_mean: torch.Tensor | None = None,   # SealKV: per-page K channel mean (pages, kv_heads, head_dim)
+    sealkv_fp16: tuple | None = None,     # SealKV: (k_fp16, v_fp16, page_fp16_slot)
     pre_appended_len: int = 0,          # new tokens already written to the cache; count but don't append
     n_kv_heads_override: int | None = None,
     num_warps: int | None = None,
@@ -2034,8 +2100,10 @@ def paged_attn_triton_decode(
         if k_scales.shape != (k_cache.shape[0], page_size, n_kv_heads, head_dim // 16) or v_scales.shape != k_scales.shape:
             raise ValueError("nvfp4 scale planes must be [pages, page_size, kv_heads, head_dim // 16]")
     elif qc is None:
-        _check_tensor("k_cache", k_cache)
-        _check_tensor("v_cache", v_cache)
+        _check_tensor("k_cache", k_cache, None)
+        _check_tensor("v_cache", v_cache, None)
+        if not _cache_dtype_ok(k_cache) or v_cache.dtype != k_cache.dtype:
+            raise ValueError("k_cache and v_cache must be float16 or float8_e4m3fn")
         if q.ndim != 4 or k_cache.ndim != 4 or v_cache.ndim != 4:
             raise ValueError("q, k_cache and v_cache must be rank-4 tensors")
         _, page_size, n_kv_heads, cache_dim = k_cache.shape
@@ -2143,6 +2211,13 @@ def paged_attn_triton_decode(
             partial_o = q   # unused
             partial_ml = q  # unused
         t_w = triton.next_power_of_2(block_n + max(q_len - 1, 0)) if (d_rel > 0 and q_len > 1) else 16
+        has_k_mean = nvfp4 and k_mean is not None
+        has_sealkv_fp16 = nvfp4 and sealkv_fp16 is not None
+        sealkv_tail = ()
+        if nvfp4:
+            km_arg = k_mean if has_k_mean else q
+            kfp16_arg, vfp16_arg, slot_arg = sealkv_fp16 if has_sealkv_fp16 else (q, q, q)
+            sealkv_tail = (km_arg, kfp16_arg, vfp16_arg, slot_arg, has_k_mean, has_sealkv_fp16)
         args = (
             q, k_cache, v_cache, block_table, cache_seqlens, out, partial_o, partial_ml,
             k_scales, v_scales, h32,
@@ -2152,12 +2227,14 @@ def paged_attn_triton_decode(
             page_size, head_dim, hd_pad, float(softmax_scale),
             bool(causal), int(window_left), int(window_right), float(softcap or 0.0),
             splits == 1, has_sinks, block_rows, block_n,
-        ) + ((sink_rows, rel_extent, d_rel, d_rel_pad, t_w) if per_query else ())
+        ) + ((sink_rows, rel_extent, d_rel, d_rel_pad, t_w) if per_query else ()) + sealkv_tail
         return args, splits, partial_o, partial_ml
 
     with torch.cuda.device(q.device):
+        cache_fp8 = k_cache.dtype == getattr(torch, "float8_e4m3fn", None)
         pick_key = (head_dim, hd_pad, qck, qcv, q_len, block_rows, h_blocks, bool(causal), window_left >= 0,
-                    window_right >= 0, has_sinks, num_warps, num_stages, candidates[0], nvfp4) + \
+                    window_right >= 0, has_sinks, num_warps, num_stages, candidates[0], nvfp4, cache_fp8,
+                    nvfp4 and k_mean is not None, nvfp4 and sealkv_fp16 is not None) + \
                    ((sink_rows, rel_extent, d_rel, d_rel_pad) if per_query else ())
         block_n = pick_config(
             q.device, "paged_attn_decode", pick_key, candidates,
@@ -2167,11 +2244,18 @@ def paged_attn_triton_decode(
 
         if k is not None and kv_append_len:
             if nvfp4:
-                from ...cache.nvfp4 import _nvfp4_quant_append_kernel   # lazy: cache.nvfp4 imports this module in stage_range
-                _nvfp4_quant_append_kernel[(bsz * kv_append_len,)](
-                    k, v, k_cache, k_scales, v_cache, v_scales, block_table, cache_seqlens,
-                    kv_append_len, block_table.stride(0),
-                    H = n_kv_heads, G = head_dim // 16, PAGE = page_size, num_warps = 4)
+                from ...cache.nvfp4 import (
+                    _nvfp4_quant_append_kernel,
+                    _nvfp4_quant_consts,
+                    _nvfp4_fast_update,
+                )
+                q_args = (k, v, k_cache, k_scales, v_cache, v_scales, block_table, cache_seqlens,
+                          kv_append_len, block_table.stride(0))
+                q_consts = dict(H = n_kv_heads, G = head_dim // 16, PAGE = page_size, **_nvfp4_quant_consts(k.device))
+                if _nvfp4_fast_update():
+                    _fast_dispatch(_nvfp4_quant_append_kernel, (bsz * kv_append_len,), q_args, q_consts)
+                else:
+                    _nvfp4_quant_append_kernel[(bsz * kv_append_len,)](*q_args, **q_consts)
             else:
                 _paged_kv_update(k, v, k_cache, v_cache, block_table, cache_seqlens, num_pages_per_seq, bsz, kv_append_len,
                                  n_kv_heads, page_size, head_dim)
@@ -2200,7 +2284,8 @@ def fn_triton_paged_attn_decode(args: AttnArgs) -> torch.Tensor | None:
         args.q_len > 16 or
         args.dim > 512 or
         args.q.dtype != torch.float16 or
-        args.k_cache.dtype != torch.float16
+        not _cache_dtype_ok(args.k_cache) or
+        args.v_cache.dtype != args.k_cache.dtype
     ):
         return None
 
@@ -2317,7 +2402,7 @@ def _paged_attn_prefill_inner(
                 else:
                     k_tile = tl.load(k_ptrs)
 
-        scores = tl.dot(q_tile, k_tile)
+        scores = tl.dot(q_tile, k_tile.to(q_tile.dtype))
         if SOFTCAP > 0.0:
             scores = (2.0 / (1.0 + tl.exp2(scores * (-2.0 * qk_scale_log2e / SOFTCAP))) - 1.0) * (SOFTCAP * 1.4426950408889634)
         else:
@@ -2395,6 +2480,7 @@ def _paged_attn_prefill_inner(
                 else:
                     v_tile = tl.load(v_ptrs)
         acc *= alpha[:, None]
+        v_tile = v_tile.to(q_tile.dtype)
         acc = tl.dot(p.to(v_tile.dtype), v_tile, acc)
         m = m_new
     return acc, m, l
@@ -2946,7 +3032,7 @@ def _paged_attn_prefill_rel_far_kernel(
                 k_tile = tl.load(k_ptrs, mask = d_mask[:, None], other = 0.0)
             else:
                 k_tile = tl.load(k_ptrs)
-            scores = tl.dot(q_tile, k_tile) * qk_scale_log2e
+            scores = tl.dot(q_tile, k_tile.to(q_tile.dtype)) * qk_scale_log2e
             if NEW_KV == 1:
                 scores = tl.where(offs_n[None, :] < c_hi, scores, -float("inf"))
             m_new = tl.maximum(m, tl.max(scores, axis = 1))
@@ -2964,6 +3050,7 @@ def _paged_attn_prefill_rel_far_kernel(
             else:
                 v_tile = tl.load(v_ptrs)
             acc *= alpha[:, None]
+            v_tile = v_tile.to(q_tile.dtype)
             acc = tl.dot(p.to(v_tile.dtype), v_tile, acc)
             m = m_new
 
@@ -3051,7 +3138,7 @@ def _prefill_rel_rolling_loop(
             k_tile = tl.load(k_ptrs, mask = (offs_n[None, :] < n_end_mask) & d_mask[:, None], other = 0.0)
         else:
             k_tile = tl.load(k_ptrs, mask = offs_n[None, :] < n_end_mask, other = 0.0)
-        scores = tl.dot(q_tile, k_tile) * qk_scale_log2e
+        scores = tl.dot(q_tile, k_tile.to(q_tile.dtype)) * qk_scale_log2e
 
         d_lo = (q_abs_0 - n0 - BLOCK_N) + offs_n_base
         b_lo = tl.load(
@@ -3087,6 +3174,7 @@ def _prefill_rel_rolling_loop(
         else:
             v_tile = tl.load(v_ptrs, mask = offs_n[:, None] < n_end_mask, other = 0.0)
         acc *= alpha[:, None]
+        v_tile = v_tile.to(q_tile.dtype)
         acc = tl.dot(p.to(v_tile.dtype), v_tile, acc)
         m = m_new
 
@@ -3356,8 +3444,10 @@ def paged_attn_triton_prefill(
         k_cache = q  # never dereferenced: the page ranges are empty
         v_cache = q
     elif qc is None:
-        _check_tensor("k_cache", k_cache)
-        _check_tensor("v_cache", v_cache)
+        _check_tensor("k_cache", k_cache, None)
+        _check_tensor("v_cache", v_cache, None)
+        if not _cache_dtype_ok(k_cache) or v_cache.dtype != k_cache.dtype:
+            raise ValueError("k_cache and v_cache must be float16 or float8_e4m3fn")
         _, page_size, n_kv_heads, cache_dim = k_cache.shape
         if v_cache.shape != k_cache.shape:
             raise ValueError("v_cache must have the same shape as k_cache")
@@ -3548,7 +3638,7 @@ def paged_attn_triton_prefill(
     # window cannot merge through it, while fa75 writes the unnormalized (o, m, l) the combine needs
     if (
         staging_slices is None and
-        qc is None and k_cache is not None and new_kv_mode == 0 and causal and
+        qc is None and k_cache is not None and k_cache.dtype == torch.float16 and new_kv_mode == 0 and causal and
         _window_prefill_ok(q, q_len, window_left, window_right, softcap, has_sinks)
     ):
         from .torch import sdpa_prefill_paged
@@ -3707,8 +3797,9 @@ def paged_attn_triton_prefill(
         # the kv range rather than from anything above: a pick made without it fails to launch on a chunk
         # whose candidates split differently
         split_tiles = tuple(kv_splits(m, num_pages_per_seq) > 1 for m in sorted({c[0] for c in candidates}))
+        cache_fp8 = k_cache is not None and k_cache.dtype == getattr(torch, "float8_e4m3fn", None)
         pick_key = (head_dim, hd_pad, qck, qcv, new_kv_mode, bool(causal), window_left >= 0,
-                    window_right >= 0, has_sinks, stock, split_tiles, staging_slices is not None) + \
+                    window_right >= 0, has_sinks, stock, split_tiles, staging_slices is not None, cache_fp8) + \
                    ((sink_rows, rel_extent) if sink_rows or rel_extent else ())
         def probe(cfg):
             if staging_slices is None:
@@ -3876,7 +3967,8 @@ def fn_triton_paged_attn_prefill(args: AttnArgs) -> torch.Tensor | None:
         args.q_len <= 16 or
         args.dim > 512 or
         args.q.dtype != torch.float16 or
-        args.k_cache.dtype != torch.float16
+        not _cache_dtype_ok(args.k_cache) or
+        args.v_cache.dtype != args.k_cache.dtype
     ):
         return None
 
@@ -4338,13 +4430,25 @@ def fn_nvfp4_paged_decode(args: AttnArgs) -> torch.Tensor | None:
         # per span — same decomposition as get_non_causal_span_arglist's quant-direct branch:
         # span (a, b) reads up to kv position cache_seqlens + b, rows past b sit above the
         # derived length and are never touched.
-        from ...cache.nvfp4 import _nvfp4_quant_append_kernel
+        from ...cache.nvfp4 import (
+            _nvfp4_quant_append_kernel,
+            _nvfp4_quant_consts,
+            _nvfp4_fast_update,
+        )
         if args.k is not None:
             bsz = args.q.shape[0]
-            _nvfp4_quant_append_kernel[(bsz * args.q_len,)](
+            q_args = (
                 args.k, args.v, args.k_cache, args.k_scales, args.v_cache, args.v_scales,
                 args.block_table, args.cache_seqlens, args.q_len, args.block_table.stride(0),
-                H = args.num_kv_heads, G = args.dim // 16, PAGE = args.k_cache.shape[1], num_warps = 4)
+            )
+            q_consts = dict(
+                H = args.num_kv_heads, G = args.dim // 16, PAGE = args.k_cache.shape[1],
+                **_nvfp4_quant_consts(args.k.device),
+            )
+            if _nvfp4_fast_update():
+                _fast_dispatch(_nvfp4_quant_append_kernel, (bsz * args.q_len,), q_args, q_consts)
+            else:
+                _nvfp4_quant_append_kernel[(bsz * args.q_len,)](*q_args, **q_consts)
         outs = []
         for span in args.non_causal_spans:
             a, b, nc = span[:3]

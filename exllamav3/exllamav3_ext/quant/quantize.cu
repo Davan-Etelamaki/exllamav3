@@ -8,6 +8,7 @@
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <map>
 #include <cstdlib>
+#include <cstring>
 #include "../util.h"
 #include "../util.cuh"
 #include "codebook.cuh"
@@ -121,7 +122,7 @@ bool quantize_tiles_use_fast(int K, int cb)
 #else
     if (K < 2 || K > 4) return false;
     const char* env = std::getenv("EXL3_FAST_QUANT");
-    return env && env[0] == '1';
+    return env && std::strcmp(env, "1") == 0;
 #endif
 }
 
@@ -171,13 +172,15 @@ static QtLaunch qt_launch(int device, int K, int cb, int L)
 {
     const auto* props = at::cuda::getDeviceProperties(device);
     const bool optimized = quantize_tiles_use_optimized(props->major, props->minor, K, cb);
-    const bool fast = optimized && L == 256 && quantize_tiles_use_fast(K, cb);
+    const bool fast = (optimized || (K == 3 && props->major == 8 && (props->minor == 9 || props->minor == 6)))
+        && L == 256 && quantize_tiles_use_fast(K, cb);
+    const bool dense = optimized || fast;
     const int edges = 65536 >> K;
-    const int cost_arrays = optimized ? (K == 1 ? 1 : 2) : (K >= QT_SHARED_COSTS_MIN_K ? 2 : 0);
+    const int cost_arrays = dense ? (K == 1 ? 1 : 2) : (K >= QT_SHARED_COSTS_MIN_K ? 2 : 0);
     // The costs-only layout (ROCm) drops the staged input tile and the argmin scratch from the
     // optimized kernels' shared memory; the generic kernels keep their layout
     const int shmem = cost_arrays * edges * sizeof(half)
-        + (optimized && QT_OPTIMIZED_COSTS_ONLY ? 0 : L * sizeof(half) + 64 + 128);
+        + (dense && QT_OPTIMIZED_COSTS_ONLY ? 0 : L * sizeof(half) + 64 + 128);
     const auto& instances = optimized ? quantize_tiles_optimized_instances : quantize_tiles_kernel_instances;
     const auto& instances_row = optimized ? quantize_tiles_optimized_instances_row : quantize_tiles_kernel_instances_row;
     auto kernel = L == 256 ? (fast ? qt_fast_instance(K, cb) : instances[K - 1 + 8 * cb]) : instances_row[K - 1];
@@ -192,7 +195,7 @@ static QtLaunch qt_launch(int device, int K, int cb, int L)
     cuda_check(cudaFuncGetAttributes(&attr, kernel));
     int blocks_per_sm;
     cuda_check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_sm, kernel, attr.maxThreadsPerBlock, shmem));
-    return {optimized, fast, kernel, attr.maxThreadsPerBlock, shmem, blocks_per_sm};
+    return {dense, fast, kernel, attr.maxThreadsPerBlock, shmem, blocks_per_sm};
 }
 
 // For the Python scratch allocation: whether the dense specialization runs for this configuration
