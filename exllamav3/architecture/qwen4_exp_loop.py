@@ -352,9 +352,10 @@ class Qwen4ExpLoopModel(Model):
                           and 0 <= c.loop_core_start < c.loop_core_end <= c.num_hidden_layers)
         # Drop the old per-pass adapters from the reused block modules before re-mount.
         for m in blocks.values():
-            lp = getattr(m, "lora_perpass", None)
-            if lp:
-                lp.clear()
+            for sm in m:
+                lp = getattr(sm, "lora_perpass", None)
+                if lp:
+                    lp.clear()
         self._splice_loop_chain(c, c.loop_core_start, c.loop_core_end, n,
                                 head, blocks, ples, tail)
         self.overlay_loaded = False
