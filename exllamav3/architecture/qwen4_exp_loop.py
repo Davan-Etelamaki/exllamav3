@@ -34,6 +34,8 @@ from ..modules.module import Module
 #: variants (the 35B sidecar releases carry loop_config in ckpt_best.json, so
 #: their BASE config.json still names the stock arch).
 _PLAIN_TO_LOOPED = {
+    "Qwen4ExpForCausalLM": "LoopedQwen4ExpForCausalLM",
+    "Qwen4ExpForConditionalGeneration": "LoopedQwen4ExpForConditionalGeneration",
     "Qwen4MoeForCausalLM": "LoopedQwen4MoeForCausalLM",
     "Qwen4MoeForConditionalGeneration": "LoopedQwen4MoeForConditionalGeneration",
 }
