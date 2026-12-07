@@ -596,8 +596,7 @@ class QSAIndexer(Module):
         no per-layer H2D copy of the positions, no index arithmetic in torch. The pool kernel
         also writes the chunk's trailing incomplete pool (never selected; rebuilt once complete).
         """
-        from .attention_fn.qsa_triton import _qsa_stage_kernel, _qsa_pool_update_kernel
-        from .attention_fn.mla_triton import _mla_plane_update_kernel
+        from .attention_fn.qsa_triton import _qsa_stage_kernel, _qsa_raw_k_nvfp4_update_kernel, _qsa_pool_update_kernel
         from ..util.tensor import g_tensor_cache, get_for_device
         bsz, seqlen, _ = x.shape
         dev = x.device
@@ -616,24 +615,27 @@ class QSAIndexer(Module):
             .view(bsz, seqlen, H, dk)
         kraw = self._workspace(R, R * dk, torch.half, "qsa_up_k", dev) \
             .view(bsz, seqlen, dk)
+        use_cvt_e2m1 = torch.cuda.get_device_capability(dev)[0] >= 10
         with torch.cuda.device(dev):
             _qsa_stage_kernel[(R, H + 1)](
                 qk, self._norm_w_half("q", dev), q, kraw, R,
                 eps = float(self.q_layernorm.rms_norm_eps), H_i = H, D = dk,
             )
             rope.apply(q, None, 0, seqlens, None, True)
-            _mla_plane_update_kernel[(R,)](
-                kraw, layer.raw_k, bt, seqlens, npr, seqlen,
-                page_size = page_size, D = dk, DST_D = 0, DST_OFF = 0,
+            _qsa_raw_k_nvfp4_update_kernel[(R,)](
+                kraw, layer.raw_k, layer.raw_ks, bt, seqlens, npr, seqlen,
+                page_size = page_size, D = dk, G = dk // 16, USE_CVT_E2M1 = use_cvt_e2m1,
             )
             # MAXPOOLS is documentation of the grid height only (unused in the body); a fixed
             # value keeps one compile across chunk lengths
             _qsa_pool_update_kernel[(bsz, seqlen // cr + 1)](
-                layer.raw_k.view(-1, dk), layer.pooled.view(-1, dk), self._norm_w_half("k", dev),
+                layer.raw_k.view(-1, dk // 2), layer.raw_ks.view(-1, dk // 16),
+                layer.pooled.view(-1, dk), self._norm_w_half("k", dev),
                 rope.inv_freq, bt, seqlens, npr, seqlen,
                 page_size = page_size, P = cr, D = dk, ROPE_R = 2 * rope.inv_freq.numel(),
                 attn_factor = float(rope.attn_factor),
                 eps = float(self.k_layernorm.rms_norm_eps), MAXPOOLS = 1,
+                USE_CVT_E2M1 = use_cvt_e2m1,
             )
         return q
 

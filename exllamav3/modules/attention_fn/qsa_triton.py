@@ -37,6 +37,7 @@ import triton.language as tl
 
 from ...util.backend import ROCM
 from ...util.tensor import g_tensor_cache
+from ...cache.nvfp4 import _nvfp4_quant_pack_row, _nvfp4_dq_elem_fast
 from .smem import pick_config, shared_bytes, halving_ladder, NoFittingConfig
 from .triton_paged import (combine_subtiles, _qc_load_kt, _qc_load_v, _rot_h32, _get_h32,
                            _get_dummy_f32, _nvfp4_load_kt, _nvfp4_load_v)
@@ -73,10 +74,46 @@ def _qsa_stage_kernel(
         tl.store(k_out + row * D + offs, x)
 
 
+@triton.jit(do_not_specialize = ["append_len", "num_pages_per_seq"])
+def _qsa_raw_k_nvfp4_update_kernel(
+    rows_new,            # (R, D) fp16 raw indexer keys
+    raw_k_cache,         # (pages, page_size, D // 2) uint8 packed E2M1
+    raw_ks_cache,        # (pages, page_size, D // 16) float8e4nv per-16 scales
+    block_table,
+    cache_seqlens,
+    num_pages_per_seq,
+    append_len,
+    page_size: tl.constexpr,
+    D: tl.constexpr,
+    G: tl.constexpr,
+    USE_CVT_E2M1: tl.constexpr = False,
+):
+    """Quantize raw indexer keys to NVFP4 (packed E2M1 bytes + per-16 E4M3 scales)
+    and scatter them into their physical cache page slot."""
+    row = tl.program_id(0)
+    batch = row // append_len
+    pos = row - batch * append_len
+
+    abs_pos = tl.load(cache_seqlens + batch) + pos
+    page = abs_pos // page_size
+    page_off = abs_pos - page * page_size
+    phys = tl.load(block_table + batch * num_pages_per_seq + page)
+    tok = phys.to(tl.int64) * page_size + page_off
+
+    offs_g = tl.arange(0, G)
+    offs_e = tl.arange(0, 16)
+    offs_b = tl.arange(0, 8)
+    x = tl.load(rows_new + row.to(tl.int64) * D + offs_g[:, None] * 16 + offs_e[None, :])
+    packed, scl = _nvfp4_quant_pack_row(x, G, True, USE_CVT_E2M1)
+    tl.store(raw_k_cache + tok * (D // 2) + offs_g[:, None] * 8 + offs_b[None, :], packed)
+    tl.store(raw_ks_cache + tok * G + offs_g, scl)
+
+
 @triton.jit(do_not_specialize = ["num_pages_per_row", "append_len"])
 def _qsa_pool_update_kernel(
-    raw_plane,           # flat (pages * page_size, D) fp16 raw indexer keys
-    pool_plane,          # flat (pages * page_size // P, D) fp16 pooled keys
+    raw_plane,           # flat (pages * page_size, D // 2) uint8 packed E2M1 raw keys
+    raw_ks_plane,        # flat (pages * page_size, D // 16) float8e4nv per-16 scales
+    pool_plane,          # flat (pages * page_size // P, D) fp8/fp16 pooled keys
     k_norm_w,            # (D,) fp16
     inv_freq,            # (ROPE_R // 2,) fp32
     block_table,         # (bsz, num_pages_per_row) i32
@@ -90,12 +127,10 @@ def _qsa_pool_update_kernel(
     attn_factor: tl.constexpr,
     eps: tl.constexpr,
     MAXPOOLS: tl.constexpr,      # grid height: append_len // P + 1
+    USE_CVT_E2M1: tl.constexpr = False,
 ):
-    """(Re)build the pooled keys of the blocks touched by this append: fp32 mean of the
-    present raw keys, RMS norm (+1 constant bias), partial NEOX rope at the block start.
-    The fp16 rounding points match the eager path (mean -> fp16, norm -> fp16, rope math in
-    fp16 with fp16-rounded sin/cos). The three segments (rope lo/hi halves, pass-through)
-    are separate register vectors so the NEOX pair rotation needs no in-register shuffle."""
+    """(Re)build the pooled keys of the blocks touched by this append: dequantize
+    NVFP4 raw keys, fp32 mean, RMS norm (+1 constant bias), partial NEOX rope at block start."""
     b = tl.program_id(0)
     pi = tl.program_id(1)
     pos0 = tl.load(cache_seqlens + b)
@@ -109,10 +144,22 @@ def _qsa_pool_update_kernel(
     # The pass-through lanes as their own vector where their count is a power of two, else as the whole row
     # masked down to them
     PS_W: tl.constexpr = PASS if (PASS & (PASS - 1)) == 0 else D
+    HB: tl.constexpr = HALF // 2
+    HG: tl.constexpr = HALF // 16
+    DB: tl.constexpr = D // 2
+    DG: tl.constexpr = D // 16
     offs_h = tl.arange(0, HALF)
+    offs_hb = tl.arange(0, HB)
+    offs_hg = tl.arange(0, HG)
     if PASS > 0:
         offs_p = D - PS_W + tl.arange(0, PS_W)
         ps_ok = offs_p >= ROPE_R
+        PS_B: tl.constexpr = PS_W // 2
+        PS_G: tl.constexpr = PS_W // 16
+        offs_pb = (D - PS_W) // 2 + tl.arange(0, PS_B)
+        offs_pg = (D - PS_W) // 16 + tl.arange(0, PS_G)
+        ps_b_ok = offs_pb >= (ROPE_R // 2)
+        ps_g_ok = offs_pg >= (ROPE_R // 16)
     bt = block_table + b * num_pages_per_row
     # Pools never straddle pages (page_size % P == 0): one scalar page lookup per pool
     phys0 = tl.load(bt + (pool * P) // page_size)
@@ -122,13 +169,30 @@ def _qsa_pool_update_kernel(
         offs_j = tl.arange(0, P)
         valid_j = (pool * P + offs_j) < t_end
         rows = row0 + offs_j
-        acc_lo = tl.sum(tl.load(raw_plane + rows[:, None] * D + offs_h[None, :],
-                                mask = valid_j[:, None], other = 0.0).to(tl.float32), axis = 0)
-        acc_hi = tl.sum(tl.load(raw_plane + rows[:, None] * D + HALF + offs_h[None, :],
-                                mask = valid_j[:, None], other = 0.0).to(tl.float32), axis = 0)
+        kb_lo = tl.load(raw_plane + rows[:, None] * DB + offs_hb[None, :],
+                        mask = valid_j[:, None], other = 0).to(tl.int32)
+        ks_lo = tl.load(raw_ks_plane + rows[:, None] * DG + offs_hg[None, :],
+                        mask = valid_j[:, None], other = 0.0).to(tl.float32)
+        ks_lo_b = tl.reshape(tl.broadcast_to(ks_lo[:, :, None], (P, HG, 8)), (P, HB))
+        dq_lo = _nvfp4_dq_elem_fast(kb_lo, ks_lo_b, USE_CVT_E2M1)
+        acc_lo = tl.sum(tl.where(valid_j[:, None], dq_lo, 0.0), axis = 0)
+
+        kb_hi = tl.load(raw_plane + rows[:, None] * DB + (HB + offs_hb)[None, :],
+                        mask = valid_j[:, None], other = 0).to(tl.int32)
+        ks_hi = tl.load(raw_ks_plane + rows[:, None] * DG + (HG + offs_hg)[None, :],
+                        mask = valid_j[:, None], other = 0.0).to(tl.float32)
+        ks_hi_b = tl.reshape(tl.broadcast_to(ks_hi[:, :, None], (P, HG, 8)), (P, HB))
+        dq_hi = _nvfp4_dq_elem_fast(kb_hi, ks_hi_b, USE_CVT_E2M1)
+        acc_hi = tl.sum(tl.where(valid_j[:, None], dq_hi, 0.0), axis = 0)
+
         if PASS > 0:
-            acc_ps = tl.sum(tl.load(raw_plane + rows[:, None] * D + offs_p[None, :],
-                                    mask = valid_j[:, None] & ps_ok[None, :], other = 0.0).to(tl.float32), axis = 0)
+            kb_ps = tl.load(raw_plane + rows[:, None] * DB + offs_pb[None, :],
+                            mask = valid_j[:, None] & ps_b_ok[None, :], other = 0).to(tl.int32)
+            ks_ps = tl.load(raw_ks_plane + rows[:, None] * DG + offs_pg[None, :],
+                            mask = valid_j[:, None] & ps_g_ok[None, :], other = 0.0).to(tl.float32)
+            ks_ps_b = tl.reshape(tl.broadcast_to(ks_ps[:, :, None], (P, PS_G, 8)), (P, PS_B))
+            dq_ps = _nvfp4_dq_elem_fast(kb_ps, ks_ps_b, USE_CVT_E2M1)
+            acc_ps = tl.sum(tl.where(valid_j[:, None] & ps_ok[None, :], dq_ps, 0.0), axis = 0)
         cnt = tl.sum(valid_j.to(tl.float32), axis = 0)
     else:
         acc_lo = tl.zeros((HALF,), tl.float32)
@@ -138,11 +202,25 @@ def _qsa_pool_update_kernel(
         cnt = 0.0
         for j in range(P):
             if pool * P + j < t_end:
-                row = raw_plane + (row0 + j) * D
-                acc_lo += tl.load(row + offs_h).to(tl.float32)
-                acc_hi += tl.load(row + HALF + offs_h).to(tl.float32)
+                r = row0 + j
+                rb = raw_plane + r * DB
+                rs = raw_ks_plane + r * DG
+                kb_lo = tl.load(rb + offs_hb[None, :]).to(tl.int32)
+                ks_lo = tl.load(rs + offs_hg[None, :]).to(tl.float32)
+                ks_lo_b = tl.reshape(tl.broadcast_to(ks_lo[:, :, None], (1, HG, 8)), (1, HB))
+                acc_lo += tl.sum(_nvfp4_dq_elem_fast(kb_lo, ks_lo_b, USE_CVT_E2M1), axis = 0)
+
+                kb_hi = tl.load(rb + (HB + offs_hb)[None, :]).to(tl.int32)
+                ks_hi = tl.load(rs + (HG + offs_hg)[None, :]).to(tl.float32)
+                ks_hi_b = tl.reshape(tl.broadcast_to(ks_hi[:, :, None], (1, HG, 8)), (1, HB))
+                acc_hi += tl.sum(_nvfp4_dq_elem_fast(kb_hi, ks_hi_b, USE_CVT_E2M1), axis = 0)
+
                 if PASS > 0:
-                    acc_ps += tl.load(row + offs_p, mask = ps_ok, other = 0.0).to(tl.float32)
+                    kb_ps = tl.load(rb + offs_pb[None, :], mask = ps_b_ok[None, :], other = 0).to(tl.int32)
+                    ks_ps = tl.load(rs + offs_pg[None, :], mask = ps_g_ok[None, :], other = 0.0).to(tl.float32)
+                    ks_ps_b = tl.reshape(tl.broadcast_to(ks_ps[:, :, None], (1, PS_G, 8)), (1, PS_B))
+                    dq_ps = tl.sum(_nvfp4_dq_elem_fast(kb_ps, ks_ps_b, USE_CVT_E2M1), axis = 0)
+                    acc_ps += tl.where(ps_ok, dq_ps, 0.0)
                 cnt += 1.0
 
     # fp32 mean -> fp16 (the norm reads the rounded values, like the eager path)

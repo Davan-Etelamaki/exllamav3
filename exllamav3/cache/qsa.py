@@ -27,38 +27,45 @@ class QSAPlanes:
         self.compress_ratio = idx.compress_ratio
         assert PAGE_SIZE % self.compress_ratio == 0
         num_pages = max_num_tokens // PAGE_SIZE
-        self.raw_k_shape = (num_pages, PAGE_SIZE, self.index_head_dim)
+        assert self.index_head_dim % 16 == 0, "NVFP4 QSA raw_k requires index_head_dim % 16 == 0"
+        self.raw_k_shape = (num_pages, PAGE_SIZE, self.index_head_dim // 2)
+        self.raw_ks_shape = (num_pages, PAGE_SIZE, self.index_head_dim // 16)
         self.pooled_shape = (num_pages, PAGE_SIZE // self.compress_ratio, self.index_head_dim)
         self.raw_k = None
+        self.raw_ks = None
         self.pooled = None
 
     @override
     def alloc(self, device: torch.device):
         super().alloc(device)
-        self.raw_k = torch.zeros(self.raw_k_shape, dtype = torch.float8_e4m3fn, device = device)
+        self.raw_k = torch.zeros(self.raw_k_shape, dtype = torch.uint8, device = device)
+        self.raw_ks = torch.zeros(self.raw_ks_shape, dtype = torch.float8_e4m3fn, device = device)
         self.pooled = torch.zeros(self.pooled_shape, dtype = torch.float8_e4m3fn, device = device)
 
     @override
     def free(self):
         super().free()
         self.raw_k = None
+        self.raw_ks = None
         self.pooled = None
 
     @override
     def copy_page(self, source, from_page: int, to_page: int, num_tokens: int):
         super().copy_page(source, from_page, to_page, num_tokens)
         self.raw_k[to_page, :num_tokens].copy_(source.raw_k[from_page, :num_tokens], non_blocking = True)
+        self.raw_ks[to_page, :num_tokens].copy_(source.raw_ks[from_page, :num_tokens], non_blocking = True)
         nb = (num_tokens + self.compress_ratio - 1) // self.compress_ratio
         self.pooled[to_page, :nb].copy_(source.pooled[from_page, :nb], non_blocking = True)
 
     @override
     def get_tensors(self):
-        return super().get_tensors() + [self.raw_k, self.pooled]
+        return super().get_tensors() + [self.raw_k, self.raw_ks, self.pooled]
 
     @override
     def storage_size(self):
         return super().storage_size() + \
-            (np.prod(self.raw_k_shape) + np.prod(self.pooled_shape)) * torch.float8_e4m3fn.itemsize
+            np.prod(self.raw_k_shape) * torch.uint8.itemsize + \
+            (np.prod(self.raw_ks_shape) + np.prod(self.pooled_shape)) * torch.float8_e4m3fn.itemsize
 
 
 class CacheLayer_qsa(QSAPlanes, CacheLayer_fp16):
