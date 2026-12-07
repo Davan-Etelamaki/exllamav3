@@ -322,6 +322,13 @@ class Qwen4ExpLoopModel(Model):
         c.layer_map_str = None
         self.modules_dict = None            # rebuilt lazily over the new list
         self.prepare_layer_map()            # recompute fwd_modules + instance counts
+        from ..modules.hyperconnections import GatedResidual
+        GatedResidual.link_sites(self.modules)
+        for bi in range(max(0, cs - 1), ce):
+            blk = blocks.get(bi)
+            mlp_hc = getattr(blk, "mlp_hc", None) if blk is not None else None
+            if isinstance(mlp_hc, GatedResidual):
+                mlp_hc.next_site = None
         self.loop_aux = [m for m in chain if isinstance(m, LoopSeamModule)]
         print(f"[LOOPFIN] graph: n={n} core=[{cs},{ce}) T={T} mode={c.loop_mode} "
               f"omega={c.loop_cd_omega} ref={c.loop_cd_ref} map_len={len(lay['lm'])} "
