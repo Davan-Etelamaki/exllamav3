@@ -1961,6 +1961,9 @@ class Generator:
                     out[i, wi:] = long[0, wi - 1]
                 job._replay_pending = wi
                 if wi > H:
+                    # Past the regular window the draft is the suffix-match continuation,
+                    # which the corpus bank never served: credit the whole window as miss.
+                    job._gs_window_hit = False
                     replay_row = True
                 continue
             job._replay_pending = None

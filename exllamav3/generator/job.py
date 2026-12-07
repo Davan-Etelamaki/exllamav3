@@ -298,6 +298,12 @@ class Job:
         self.gs_miss_accepted_draft_tokens = rq_state.get("gs_miss_accepted_draft_tokens", 0)
         self.gs_hit_rejected_draft_tokens = rq_state.get("gs_hit_rejected_draft_tokens", 0)
         self.gs_miss_rejected_draft_tokens = rq_state.get("gs_miss_rejected_draft_tokens", 0)
+        if "gs_hit_accepted_draft_tokens" not in rq_state and \
+                "gs_hit_rejected_draft_tokens" not in rq_state:
+            # State saved before the segments existed: credit the restored totals to the
+            # miss segment so exported hit+miss keeps equalling the total.
+            self.gs_miss_accepted_draft_tokens = self.accepted_draft_tokens
+            self.gs_miss_rejected_draft_tokens = self.rejected_draft_tokens
         self._gs_window_hit = False
         self._depth_rec = _dt.new_rec(rq_state)
         self.rq_prompt_tokens = rq_state.get("prompt_tokens")
