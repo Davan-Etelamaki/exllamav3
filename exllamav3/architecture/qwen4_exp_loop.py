@@ -308,7 +308,11 @@ class Qwen4ExpLoopModel(Model):
                 m = ples[item.ref]
             else:
                 m = self._seam_module(item.ref, c)
-            m.layer_idx = len(chain)
+            new_idx = len(chain)
+            m.layer_idx = new_idx
+            for sm in m:
+                if getattr(sm, "layer_idx", None) is not None:
+                    sm.layer_idx = new_idx
             chain.append(m)
         self.modules = head + chain + tail
         self.first_block_idx = len(head)
