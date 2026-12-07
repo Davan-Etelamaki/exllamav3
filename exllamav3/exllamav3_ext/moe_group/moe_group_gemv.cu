@@ -8,16 +8,16 @@
 // the served `act.to(torch.half)` before down_proj (served epilogue's rounding line).
 // Leg D  (template GU=false): down_proj over act_scratch; epilogue multiplies each row by its
 // routing weight and atomically accumulates into the fp32 out (the served index_add_ becomes
-// atomicAdd — accumulation order intentionally free, fence 1 prices the reassociation).
+// atomicAdd — accumulation order intentionally free).
 //
 // sm_89 form: cp.async double-buffered stages, ldmatrix + mma.sync.aligned.m16n8k16; no wgmma,
 // no TMA. Bandwidth-bound at M <= 8*top_k: the win is launch/sync removal,
-// measured in the bench window (fence 3), never claimed from launch counts.
+// measured in the bench window (tests/cpu/moe_dispatch_opcensus.py), never claimed from launch counts.
 //
 // Wire format: the int4+per-(row,qgroup)-scale unpack in moe_sm89_common.cuh::moe_unpack_int4x8
 // is the PLACEHOLDER for the exl3 trellis; the integration step substitutes that one function
-// and the qbytes/scales fields (see README.md). Restriction carried by the placeholder:
-// group_size % MOE_BLOCK_K == 0 (a table-build check will enforce it; draft trusts it).
+// and the qbytes/scales fields. Restriction carried by the placeholder:
+// group_size % MOE_BLOCK_K == 0; the table build must enforce it.
 #include "moe_sm89_common.cuh"
 
 #include <cstdio>
@@ -194,8 +194,7 @@ moe_group_gemv_kernel(const MoERouting r, const MoEPtrTable* table, const half* 
 // routing arena at FIXED addresses sized by moe_max_padded_rows/moe_max_blocks (allocated once per
 // graph-capture set by python, never mid-forward); act_scratch [num_entries, MOE_INTER] fp16;
 // out [T, MOE_HIDDEN] fp32 PRE-ZEROED (the served out = torch.zeros carries over); every table
-// ref group_size divisible by MOE_BLOCK_K; grid <= device SM count for the persistent regime
-// (draft fixed value).
+// ref group_size divisible by MOE_BLOCK_K; a persistent grid, size <= device SM count.
 extern "C" void moe_launch_group_gemv(const MoERouting* routing, const MoEPtrTable* table,
                                       const half* x, int grid, cudaStream_t stream) {
     moe_group_gemv_kernel<true ><<<grid, MOE_THREADS, 0, stream>>>(*routing, table, x);

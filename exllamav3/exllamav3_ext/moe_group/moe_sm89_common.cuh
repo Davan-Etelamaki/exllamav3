@@ -1,8 +1,7 @@
-// Shared types, geometry and sm_89 primitives for the Inkling-2 MoE grouped tier (phase 1 draft).
+// Shared types, geometry and sm_89 primitives for the Inkling-2 MoE grouped tier.
 //
 // Standalone-compilable by design: includes only cuda_runtime/cuda_fp16/cuda_fp16.hpp so
-// `nvcc -arch=compute_89 -c` verifies it without torch headers (compile-verify runs in
-// a scratch dir outside the tree; see README.md — no build in the served tree).
+// `nvcc -arch=compute_89 -c` verifies it without torch headers (no build in the served tree).
 //
 // sm_89 constraints honoured: mma.sync (m16n8k16) + cp.async pipelining; NO wgmma, NO TMA
 // (those are sm_90+). At the decode regime (entries = T*top_k, so padded rows M <= 16 per
@@ -45,8 +44,8 @@
 // ---------------------------------------------------------------------------
 // Pointer table: one entry per expert per projection. Built once at model load; the routing
 // hot path only reads expert ids, never pointers-to-pointers that move. Wire format here is the
-// generic int4 + per-(row,qgroup) fp16 scale placeholder; the exl3 trellis substititution is the
-// integration step named in README.md (fields are shaped to carry it: qbytes/scales/group_size).
+// generic int4 + per-(row,qgroup) fp16 scale placeholder; the exl3 trellis substitution is the
+// integration step (fields are shaped to carry it: qbytes/scales/group_size).
 // ---------------------------------------------------------------------------
 struct MoEWeightRef {
     const uint8_t* qbytes;      // packed int4 weights, row-major [N, K/2]
@@ -60,8 +59,7 @@ struct MoEPtrTable {
     MoEWeightRef down[MOE_NUM_EXPERTS];   // [HIDDEN, INTER] — per EXPERT, not per intermediate
 };
 
-// Table size is exact and pinned (correction: an earlier draft declared
-// down[MOE_INTER], a 228 KiB slip contradicting the pointer-table claim):
+// Table size is exact and pinned:
 // 3 * 128 * sizeof(MoEWeightRef) = 3*128*24 = 9216 B per layer.
 #define MOE_PTR_TABLE_EXPECT_SIZEOF 9216
 static_assert(sizeof(MoEPtrTable) == MOE_PTR_TABLE_EXPECT_SIZEOF, "MoEPtrTable size drifted");
@@ -77,7 +75,7 @@ static_assert(sizeof(MoEPtrTable) == MOE_PTR_TABLE_EXPECT_SIZEOF, "MoEPtrTable s
 // ---------------------------------------------------------------------------
 // Device-local routing exchange. Everything below lives at FIXED ADDRESSES allocated once per
 // graph-capture region: kernels never allocate, never synchronize, and the host never reads a
-// routing value mid-forward — the by-value doorbell lesson from the Strata audit (adopted): routing values travel through fixed addresses, dissolving the
+// routing value mid-forward — by-value doorbell: routing values travel through fixed addresses, dissolving the
 // capture-freeze limitation by construction instead of via stream syncs.
 // ---------------------------------------------------------------------------
 struct MoERouting {
@@ -165,7 +163,7 @@ __device__ __forceinline__ half moe_swiglu_softcap(float g, float u) {
 }
 
 // int4 (two nibbles per byte, biased 8) x per-row fp16 scale -> half. Placeholder for the exl3
-// trellis unpack; the substitution point is a single function on purpose (README wire-in).
+// trellis unpack; the substitution point is a single function on purpose.
 __device__ __forceinline__ void moe_unpack_int4x8(uint8_t packed8[4], half out[8], const half scale) {
     #pragma unroll
     for (int i = 0; i < 4; ++i) {

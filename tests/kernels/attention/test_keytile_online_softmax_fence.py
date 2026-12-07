@@ -1,4 +1,4 @@
-"""Correctness fence for the key-tiled online-softmax prefill attention (dsh-keytile-merge).
+"""Correctness fence for the key-tiled online-softmax prefill attention.
 
 WHAT IS UNDER TEST
 ------------------
@@ -11,8 +11,7 @@ to ``_attend_one``: rescaling reorders the summation of the exp terms, so low ma
 differ — the fence therefore asserts an ABSOLUTE-BOUND equivalence (<= 1e-4 per element),
 not bitwise equality.
 
-The merge must KEEP the current stack's two peak fixes that the old dsh-keytile branch
-regressed, so this fence asserts:
+The key-tiled path must KEEP the current stack's two peak fixes, so this fence asserts:
   (A) NUMERIC: the tiled arm matches the served arm within 1e-4 abs across shapes
       (single-tile, multi-chunk, query-tile > 1, and with kv_valid padding on/off);
   (B) BYTE BOUND: the tiled arm never materialises an (h, S, S)-class fp32 scores/bias
@@ -61,7 +60,7 @@ VIEW_OPS = {
 
 
 class PeakTensor(TorchDispatchMode):
-    """Largest single MATERIALIZED tensor (views excluded), like the parent's attend_peak probe."""
+    """Largest single MATERIALIZED tensor (views excluded)."""
 
     def __init__(self):
         super().__init__()
@@ -308,7 +307,7 @@ def main():
           f"{worst_sab:.3e} must be > {SAB_TOL:.0e} -> detector {verdict}")
 
     # ---- (D) context sweep at SERVED dims: both arms finite at S >= 32k ---------------------
-    # Inkling 2 mini (qwen4_exp) full-attention dims: h=24, kvh=2, grp=12, head_dim=256.
+    # Inkling 2 full-attention dims: h=24, kvh=2, grp=12, head_dim=256.
     SVH, SGRP, SD, SE = 2, 12, 256, 1024
     SH = SVH * SGRP
     ST = 128

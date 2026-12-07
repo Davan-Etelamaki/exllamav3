@@ -1,28 +1,22 @@
 """
 Batched paged QSA selection (bsz > 1 -> QSAIndexer._select_rows_multi, the MULTIROW kernel chain).
 
-Regression fence for the production illegal-memory-access. In the shipped code the batched
-score row was strided from the block table's PAGE count:
-
-    s_stride = -(-block_table.shape[1] // 128) * 128        # pages (e.g. 32) -> 128
-
-but a score row holds one entry per POOL, and the pool count T reaches pages * EPP with
-EPP = PAGE_SIZE / compress_ratio (64 at cr = 4). The row was therefore EPP times too short, so the
-few-query scorer wrote past the end of its row and dsa_topk scanned past the buffer: a CUDA illegal
-memory access as soon as a batched sequence passed roughly one page of context -- precisely what the
-engine's own load/warmup sweep (batch > 1) hits.
+Stride invariant for the batched chain: a score row holds one entry per POOL, not per page.
+The pool count T reaches pages * EPP with EPP = PAGE_SIZE / compress_ratio, so a stride
+strided from the block table's PAGE count (s_stride = -(-block_table.shape[1] // 128) * 128)
+is EPP times too short: the few-query scorer writes past the end of its row and dsa_topk
+scans past the buffer -- a CUDA illegal memory access as soon as a batched sequence passes
+one page of context, which every batched load/warmup sweep hits.
 
 The invariant held here is the one that matters for the batched chain: it must reproduce the proven
-per-sequence path (_select_rows -- one launch per sequence, the code the engine ran before the batched
-chain existed) *bit for bit*. Every case also asserts the geometry that made the shipped stride
-wrong (page-derived stride < T), and that the shape is a real top-k, so the fence goes RED on the
-defect instead of merely passing.
+per-sequence path (_select_rows -- one launch per sequence) *bit for bit*. Every case also asserts
+the geometry that makes a page-derived stride wrong (page-derived stride < T), and that the shape
+is a real top-k, so the fence goes RED on the defect instead of merely passing.
 
-Not asserted here: equality against select_indices_paged_ref. In this harness,
-that comparison flips between two runs of the same case (True, then False, same tensors), because
-the reference reads the cache plane through a different position model than the batched chain; it is
-not a trustworthy gate and is deliberately not used. The batched-vs-per-sequence equality above is
-reproducible across runs and geometries, including seq > 1.
+Not asserted here: equality against select_indices_paged_ref. That comparison flips between two
+runs of the same case (True, then False, same tensors), because the reference reads the cache plane
+through a different position model than the batched chain; it is not a trustworthy gate. The
+batched-vs-per-sequence equality above is reproducible across runs and geometries, including seq > 1.
 """
 import math
 import types

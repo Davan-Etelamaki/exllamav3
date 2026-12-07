@@ -40,8 +40,8 @@ def test_fused_prefill_instances(device, K, dims):
         return ref
 
     def launch(tabs_, K_down, lo, hi, m_tile, out):
-        # None, None, None: the per-expert bitrate tables added when the kernel learned mixed-K
-        # packs; this test's bundle is uniform per projection
+        # None, None, None: per-expert bitrate tables (mixed-K packs); this test's bundle is
+        # uniform per projection
         ext.exl3_moe(y, out, expert_count, token_sorted, weight_sorted, *bufs, 0, K, K, K_down,
                      *tabs_["g"], *tabs_["u"], *tabs_["d"], False, True, False, True, False, True, 0.0, 0.0, -1,
                      None, None, lo, hi, m_tile, None)

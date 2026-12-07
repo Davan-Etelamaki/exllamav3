@@ -9,8 +9,8 @@ the same layout must agree, or this test names the drift:
   C) this file's ctypes mirror + the CPU simulation constants (tests/cpu/moe_grouped_sim.py).
 
 Plus: a pointer-table builder from LinearEXL3-shaped mocks (trellis/suh/svh/mcg/mul1 exactly as
-exllamav3/modules/quant/exl3.py exposes them), with the SAME species of positive control as
-fence 1 — swap two experts' refs and the validator must go RED naming the pair.
+exllamav3/modules/quant/exl3.py exposes them), with a positive control of the same
+species: swap two experts' refs and the validator must go RED naming the pair.
 
 Runs CPU-only: torch here touches no CUDA context; exllamav3 is never imported.
 """

@@ -1,15 +1,15 @@
 """
 g_tensor_cache must stay usable inside torch.inference_mode() AND never hand out an inference tensor.
 
-Regression fence for the production load abort: the load-time autosplit dummy forward runs
-inside InferenceMode, so every tensor it created was an inference tensor. Anything the cache kept
-from that pass came back on the first real decode, where a normal-mode in-place write on an
-inference tensor raises ("Inplace update to inference tensor outside InferenceMode is not allowed").
+The load-time autosplit dummy forward runs inside InferenceMode, so any tensor the cache kept
+from that pass would come back on the first real decode, where a normal-mode in-place write on
+an inference tensor raises ("Inplace update to inference tensor outside InferenceMode is not
+allowed").
 
-The fix is that the cache allocates its entries with InferenceMode disabled, so a kept entry is a
+The contract: the cache allocates its entries with InferenceMode disabled, so a kept entry is a
 NORMAL tensor: a call inside a pass still reuses its buffer (caching is the whole point of the
 cache and the engine's serving path runs in a pass), and the same entry written outside the pass
-is legal. Disabling caching inside a pass, the earlier sledgehammer, is RED against
+is legal. Disabling caching inside a pass is RED against
 tests/kernels/dsa/test_dsa_kernels.py::test_workspaces_kept_only_for_decode_rows.
 
 The positive control feeds a cache entry an inference tensor and asserts the normal-mode write

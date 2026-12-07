@@ -31,11 +31,11 @@ not reproduce off-card), so the fence does two things instead of one:
       refusal. The two call sites (global forward_attn, sliding _sliding_attend) and the DevCtx
       wiring (one carve call in prepare_ctx, the carve cached per device) are pinned structurally.
 
-COMPILE-VERIFY ONLY / PENDING AN ON-CARD RUN, stated plainly: nvcc is not installed on this box, so the CUDA
-build of exl3_l2win.cu (real cuda_runtime.h, -lcuda-free driver calls, ROCm branch) is not compiled
-here; the host shim proves the logic, not that nvcc accepts the file. The behavioural claim — that a
-carved slice makes decode rows survive the expert traffic — is an on-card measurement (lane A/B)
-and is NOT claimed by this fence. Off-card the shim is the only answer the two calls ever get.
+This fence builds a host shim and proves the logic; it does not compile exl3_l2win.cu itself
+(real cuda_runtime.h, -lcuda-free driver calls, ROCm branch — nvcc acceptance is decided by the
+wheel build), and the behavioural claim — that a carved slice makes decode rows survive the
+expert traffic — is an on-card measurement (lane A/B), NOT claimed by this fence. Off-card the
+shim is the only answer the two calls ever get.
 
 Positive controls: six planted defects, each a mutation of the shipped source, must trip the check
 that exists to catch it; the fence REDs on any survivor.
@@ -65,8 +65,8 @@ L2WIN_CUH = QUANT / "exl3_l2win.cuh"
 CEILING = 99 * 1024 * 1024 // 2           # 49.5 MiB carve ceiling, matching exl3_l2win.cuh
 # The PACK's own numbers, read from its config.json
 # (text_config: num_attention_heads=24, num_key_value_heads=8, head_dim=128) and confirmed by the
-# on-card arm line `shapes=h24/kvh8/d128/rel1024`. The fixture earlier carried kvh=2/d=256, which no
-# served Inkling 2 pack has — sizing checks derive from this dict, so the fix keeps them honest
+# on-card arm line `shapes=h24/kvh8/d128/rel1024`. kvh=2/d=256 matches no served Inkling 2
+# pack — sizing checks derive from this dict, so they stay honest
 # instead of merely re-numbering them.
 SERVED = dict(h=24, kvh=8, d=128, rel=1024)
 
@@ -162,7 +162,7 @@ try:
 
     # ---- sizing and clamp: what the real calls must carry
     cres, _, _, _ = run_scenario(binary, "clamp_pure")
-    check("[1f] the carve ceiling is the Xolotl figure, 49.5 MiB",
+    check("[1f] the carve ceiling is the reference comparator's figure, 49.5 MiB",
           int(cres["ceiling"]) == CEILING, f"{cres['ceiling']} B == {mib(CEILING)}")
     sres, _, _, _ = run_scenario(binary, "sizing")
     row_b = int(sres["row_bytes_served"])
@@ -215,9 +215,8 @@ try:
           [c for c in acalls if c.startswith("cudaStreamSetAttribute")][-1])
 
     # ---- the field sequence: 24 layers arm the same window on one device, then a round asks for it.
-    #      Added after the on-card failure: 24 "armed" lines, 24 rounds refused
-    #      with "device carve declined", zero windows set — the arm reset the carve per layer while
-    #      the caller trusted the bytes its first arm had been handed.
+    #      Same-shape arms must keep the carve: the caller trusts the bytes its first arm was handed,
+    #      so a per-layer reset would zero the live carve while the arms still report "armed".
     rres, rcalls, _, _ = run_scenario(binary, "rearm_layers")
     check("[1ac] 24 same-shape arms keep the carve and the round gets its window",
           int(rres["layers_zeroed"]) == 0 and int(rres["carve"]) == CEILING
@@ -233,8 +232,7 @@ try:
           f"carve_rearm={rres.get('carve_rearm')} setlimit={rres.get('setlimit')}")
 
     # ---- the stream handle the SERVED decode really carries: torch's default stream is handle 0.
-    #      Every other scenario passes a fake non-zero handle, so this is the one that could have
-    #      caught the on-card refusal ("missing stream handle …" on every armed layer).
+    #      Every other scenario passes a fake non-zero handle; handle 0 must not read as absent.
     dres, dcalls, _, _ = run_scenario(binary, "default_stream")
     check("[1af] handle 0 (cudaStreamLegacy, what torch runs decode on) gets its window",
           dres.get("setattr") == "1" and int(dres["stream_rc"]) >= 0

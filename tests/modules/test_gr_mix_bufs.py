@@ -1,11 +1,9 @@
 """
 GatedResidual._gr_mix_bufs view memo (fused decode path).
 
-A live py-spy profile (20 s, production decode) put the ws closure -- three
-g_tensor_cache.get_bucketed lookups per GatedResidual site per token -- at ~9.7% of all
-samples (hyperconnections.py:568/569 leaves). The memo returns the same view tuple per
-(dev, R, M, use_combine) and its entries are built under inference_mode(False) so a
-warmup-pass view can never poison serving.
+The memo replaces per-token g_tensor_cache.get_bucketed lookups on the decode path: it
+returns the same view tuple per (dev, R, M, use_combine) and its entries are built under
+inference_mode(False) so a warmup-pass view can never poison serving.
 """
 import torch
 

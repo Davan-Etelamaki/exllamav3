@@ -78,11 +78,9 @@ int main(int argc, char** argv)
     if (scene == "rearm_layers")
     {
         // The field sequence, layer for layer: a model arms the SAME window once per attention
-        // layer (24 times on the served pack) before any decode round runs. An earlier revision
-        // reset the carve on every arm while the caller kept the bytes it had already been
-        // promised, so the card printed 24 "armed" lines and then refused every round with
-        // "device carve declined" (observed). The window must survive the
-        // re-arms, and a genuinely different shape must still re-carve.
+        // layer (24 times on the served pack) before any decode round runs. The window must
+        // survive the re-arms — the caller keeps the bytes its first arm promised — and a
+        // genuinely different shape must still re-carve.
         exl3_l2win_arm(0, shapes);
         size_t first = exl3_l2win_ctx_carve(0);
         int layers_zeroed = 0;
@@ -116,8 +114,8 @@ int main(int argc, char** argv)
     if (scene == "default_stream")
     {
         // Handle 0 is cudaStreamLegacy — the stream torch actually runs the served decode on. Every
-        // other scenario here passes a fake non-zero handle, which is exactly the blind spot that let
-        // a "missing stream handle" refusal ship while the card set zero windows (observed).
+        // other scenario here passes a fake non-zero handle, so handle 0 needs its own coverage:
+        // it must never read as a missing handle.
         exl3_l2win_arm(0, shapes);
         size_t carve = exl3_l2win_ctx_carve(0);
         shim_register(g_base, g_span);

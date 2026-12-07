@@ -2,15 +2,14 @@
 // tensor representation (exllamav3/modules/quant/exl3.py, LinearEXL3): each quantized Linear
 // holds trellis int16 [16, out_features/16, k_width] (rotated basis; k_width = 16*K with K the
 // bitrate, half-integral only for the mul1 rates), suh half [in_features], svh half
-// [out_features], optional mcg/mul1 codebooks. NO int4/qgroup fields — the draft placeholder
-// struct in moe_sm89_common.cuh stays for the mma-machinery smoke path only, until the trellis
-// stream replaces it.
+// [out_features], optional mcg/mul1 codebooks. NO int4/qgroup fields — the dense-path struct
+// in moe_sm89_common.cuh stays for the mma-machinery smoke path only.
 //
 // Hadamard consequence recorded from LinearEXL3.forward (non-fused path): the effective operand
 // chain is  x -> had_r_128(with suh) -> GEMV(rotated trellis) -> had_r_128(with svh) -> out,
 // so leg GU must consume hadamard+suh-transformed activations and leg D must apply the svh-side
 // hadamard to its accumulator tile (128-wide output blocks; 2304 and 9216 are both 128-divisible).
-// This header fixes the TABLE and its ABI fences; the stream substitution is the next commit.
+// This header fixes the TABLE and its ABI fences.
 //
 // Pure-host header: stdint/cstddef only, so the probe compiles and RUNS with no CUDA runtime
 // contact (no cudaMalloc, no kernel launch — the serving context stays untouched).
@@ -73,7 +72,7 @@ static_assert(offsetof(MoEExl3Ref, has_mcg)      == MOE_REF_EXPECT_OFF_HAS_MCG, 
 // rows, 136 blocks. ALLOCATION OWNER: the python wiring allocates ONE fixed-address arena per
 // graph-capture set (per device per layer region: sel/w/sorted_token_ids/expert_for_block/
 // counters + act_scratch) at capture-set creation, sized by these formulas; the kernels and
-// this tier never allocates mid-forward — the recall lesson: the captured address set
+// this tier never allocates mid-forward: the captured address set
 // must be stable across replays.
 inline int32_t moe_max_padded_rows(int32_t entries) {
     const int32_t touched = entries < 128 ? entries : 128;

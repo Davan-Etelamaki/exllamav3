@@ -350,9 +350,8 @@ def main():
           planted != psrc and ".trellis.data_ptr()" not in planted)
 
     print("[14] EXECUTED probe on the attribute surface read FROM SERVED SOURCE")
-    # Sections [11]/[13] pass on source shapes; an earlier wheel was GREEN on both and died
-    # in serving with 'LinearEXL3' object has no attribute 'data_ptr', because every fixture in
-    # this file happened to expose a data_ptr the served mixin does not have. STANDING RULE:
+    # Source shapes alone can pass while the served function fails: a fixture may happen to
+    # expose a method the served class does not have. STANDING RULE:
     # a probe/mechanism arm must execute the REAL served function against an attribute surface
     # DERIVED FROM THE SERVED SOURCE, never a lookalike that carries the missing method.
     QUANT = ROOT / "exllamav3/modules/quant/exl3.py"

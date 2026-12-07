@@ -1,5 +1,5 @@
 """
-Differential fence for cut 10: QSAIndexer.update_planes now launches the stage / plane-update /
+Differential fence: QSAIndexer.update_planes now launches the stage / plane-update /
 pool-update kernels through _fast_dispatch. The dispatcher must be semantically identical to
 fn[grid](*args, **consts): run update_planes once per dispatch mode and require bit-identical
 planes, pools and projected q. Positive control: changing x must change the outputs.

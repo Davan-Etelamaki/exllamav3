@@ -1,13 +1,10 @@
-// Device-routing adapter for the EXISTING exl3_moe_coop decode tier (see README
-// "Integration decision"). The served Inkling-2 MoE pays its per-layer D2H sync
-// (served `sel_cpu = host_values(sel_flat, ...)` line) only because the routing values must reach the python dispatch loop;
-// exl3_moe_coop_launch already reads sel/rw as DEVICE arrays through per-expert pointer
+// Device-routing adapter for the existing exl3_moe_coop decode tier. The served Inkling-2 MoE
+// pays its per-layer D2H sync only because the routing values must reach the python dispatch
+// loop; exl3_moe_coop_launch already reads sel/rw as DEVICE arrays through per-expert pointer
 // tables, so the group tier itself does not need reinventing. This file adapts moe_route.cu's
 // output (int32 sel, float w) to the coop contract (int64 sel, half rw) at FIXED addresses —
-// the Strata by-value doorbell rule: the exchange never allocates, never synchronizes.
-//
-// Compile-verified standalone (nvcc -c with the venv's torch includes).
-// Linked INTO the extension at wheel build time; nothing here launches a model.
+// the by-value doorbell rule: the exchange never allocates, never synchronizes.
+// Linked INTO the extension at wheel build time.
 #include "moe_exl3_table.cuh"
 #include "moe_sm89_common.cuh"
 #include "../quant/exl3_moe_coop.cuh"
@@ -29,9 +26,7 @@ __global__ void moe_route_to_coop_kernel(
 // Preconditions enforced by the python wiring (sizes pinned by exl3_moe_coop_ctr_len and the
 // capacity formula in moe_exl3_table.cuh): bsz <= MAX decode batch of the coop scratch,
 // slots <= slots_max, pointer tables built from the 128x3 independent LinearEXL3 experts,
-// act selector matches the served softcap-swiglu (README records the selector gap:
-// MOE_COOP_ACT_SOFTCAP must ride the same wheel batch or be
-// re-implemented here before this path serves).
+// and the act selector matches the served softcap-swiglu.
 extern "C" int moe_coop_launch_with_device_routing
 (
     MoeCoopParams* p,             // prepared once by python (exl3_moe_coop_prepare)

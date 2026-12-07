@@ -61,7 +61,7 @@ struct Fixture
         for (size_t i = 0; i < size_t(h) * T * ext; ++i) ((float*) rel.p())[i] = rnd() * 2.0f;
         sink.assign(size_t(T) * h * 4, 0);
         for (size_t i = 0; i < size_t(T) * h; ++i) ((float*) sink.p())[i] = rnd() * 1.5f;
-        o.assign(size_t(h) * T * d * 2, 0xEE);            // poison: a unwritten row must show up
+        o.assign(size_t(h) * T * d * 2, 0xEE);            // poison: an unwritten row must show up
         nfin.assign(4, 0);
         qpos.assign(size_t(T) * 8, 0);
         kpos.assign(size_t(S) * 8, 0);

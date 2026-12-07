@@ -4,7 +4,8 @@
 // grouped kernels' grid-stride bound, never by the host — vLLM reads num_tokens_post_padded
 // on host only because it sizes its grid dynamically; a persistent grid does not need it).
 //
-// Numerics mirror the served router exactly (fence 1 pins it): w uses the UNBIASED sigmoid
+// Numerics mirror the served router exactly (tests/cpu/inkling_moe_grouped_fence.py pins
+// it): w uses the UNBIASED sigmoid
 // score gathered at sel (served `w = scores.gather(1, sel)` line), renormalized as w/(sum+1e-20)*route_scale.
 #include "moe_sm89_common.cuh"
 
@@ -57,7 +58,7 @@ __global__ void moe_dev_topk_kernel(const MoERouting r) {
 }
 
 // Single block: histogram -> per-expert block padding -> exclusive scan -> scatter, producing
-// the on-device segment list the grouped kernels branch on (vLLM fused_moe.py:69-162 shape,
+// the on-device segment list the grouped kernels branch on (vLLM fused_moe.py shape,
 // but never leaving the GPU). blockDim.x MUST equal MOE_NUM_EXPERTS.
 __global__ void moe_build_segments_kernel(const MoERouting r) {
     __shared__ int s_scan[MOE_NUM_EXPERTS];

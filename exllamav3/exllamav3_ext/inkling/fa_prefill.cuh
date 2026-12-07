@@ -3,18 +3,15 @@
 // sm_89 flash-style PREFILL attention for Inkling 2 (Inkling2Loop global attention), behind
 // infer_params.inkling_attn_flashprefill (default False).
 //
-// What is new here, relative to the shipped fused epilogue (inkling_attn_biasfuse):
-// the fused arm still materialises an (kvh, grp*rows, cols) fp32 scores plane per key block and
-// pays a torch matmul per block. This path keeps the whole softmax inside one kernel: scores
-// live in tensor-core accumulators, the running max/denominator and the fp32 output partial
-// live in registers, and NOTHING per-key ever reaches memory except the K/V tiles the kernel
-// streams through shared memory. That is where the remaining rate against the same-card
-// tensor-core comparator lives — the compiled-kernel dimension, not the glue.
+// Softmax model vs the fused arm (inkling_attn_biasfuse): the fused arm materialises an
+// (kvh, grp*rows, cols) fp32 scores plane per key block and pays a torch matmul per block; this
+// path keeps the whole softmax inside one kernel — scores live in tensor-core accumulators, the
+// running max/denominator and the fp32 output partial live in registers, and NOTHING per-key
+// reaches memory except the K/V tiles the kernel streams through shared memory.
 //
-// The architecture's crux is honoured, not regressed: the relative-bias band (rel_extent wide per
-// row) is folded INSIDE the key-tile loop, as one gather per score element, for those tiles that
-// can overlap a row's band at all. The (h, rows, S) fp32 bias plane never comes back — the defect
-// the fuse eliminated (12.7 GiB of mostly-zeros at S=23k) stays eliminated.
+// The relative-bias band (rel_extent wide per row) is folded INSIDE the key-tile loop, as one
+// gather per score element, for those tiles that can overlap a row's band at all; no
+// (h, rows, S) fp32 bias plane is materialised anywhere on this path.
 //
 // Head dim is fixed at 256 (the served geometry) and the key/query tile sizes are DERIVED from
 // the served shapes plus the device's shared-memory limit by fa_prefill_plan below; nothing here
@@ -46,12 +43,12 @@
 #define FA_BN 32
 // Keys one fp16 P·V partial covers before the kernel promotes it into the fp32 O accumulator:
 // exactly ONE key tile. fa_prefill.cu's P·V loop runs FA_PV_FP16_KEYS/8 mma k-steps of 8 keys
-// against one fp16 accumulator and converts it to fp32 at fa_prefill.cu:416-419, at the tile's end.
+// against one fp16 accumulator and converts it to fp32 inside inkling_fa_prefill_kernel, at the
+// tile's end.
 // For one output element p = exp2(s - m) <= 1 (m is the running max INCLUDING this tile), so the
 // fp16 partial is bounded by FA_PV_FP16_KEYS * max|v| — the ceiling that keeps the fp16-PV
 // overflow (65504 at ~63k keys) out of this arm. Widening the window widens the bound
-// proportionally; the static_assert below pins it to the tile so the two cannot drift apart, and
-// tests/cpu/inkling_fa_prefill_fence.py pins every prose site of this number to this constant.
+// proportionally; the static_assert below pins it to the tile so the two cannot drift apart.
 constexpr int FA_PV_FP16_KEYS = 32;
 static_assert(FA_PV_FP16_KEYS == FA_BN,
               "the fp16 P.V window is one key tile: change FA_BN and this bound together");

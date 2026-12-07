@@ -80,9 +80,8 @@ size_t DevCtx::get_l2win_carve(int device)
 {
     std::lock_guard<std::mutex> lock(mtx);
     // One user for the carve. The l2win state memoizes a single SetLimit per device and clears that
-    // memo when a genuine re-arm changes the shapes; caching a second copy here let layer 2's re-arm
-    // zero the live carve while this cache kept answering "carved", so every decode round on the card
-    // declined. Read from the user.
+    // memo when a genuine re-arm changes the shapes; a second copy cached here could go stale
+    // against the live carve. Read from the user.
     l2win_carve[device] = exl3_l2win_ctx_carve(device);
     return l2win_carve[device];
 }
@@ -199,8 +198,8 @@ void exl3_device_banner(void)
         cudaGetLastError();
 
     // The two ceilings the persisting-L2 carve and the access-policy window are bounded by. Asked
-    // of the device rather than assumed: a carve arithmetic claim is only as good as these, and
-    // until they were read nothing on this card printed them. HIP exposes neither, so there they
+    // of the device rather than assumed: a carve arithmetic claim is only as good as these.
+    // HIP exposes neither, so there they
     // report -1 rather than failing the compile.
 #if defined(USE_ROCM)
     const long long persisting_max = -1;

@@ -1,21 +1,13 @@
 // Grouped multi-token expert tier — kernel bodies (see moe_group_ext.cuh for the contract).
 //
-// BUILD STAGE, stated plainly: the served Inkling pack quantizes its routed experts
-// (LinearEXL3 .trellis/.suh/.svh, K in [1, 8]); this build implements the fp16-dense
-// weight layout (K == 0) and REFUSES the quant layout with rc -2 and a named reason, so
-// flipping infer_params.inkling_moe_grouped_ext on today's pack keeps the eager chain by
+// The served Inkling pack quantizes its routed experts (LinearEXL3 .trellis/.suh/.svh,
+// K in [1, 8]); this build implements the fp16-dense weight layout (K == 0) and REFUSES
+// the quant layout with rc -2 and a named reason, so flipping
+// infer_params.inkling_moe_grouped_ext on today's pack keeps the eager chain by
 // refusal, never by silent wrong math. The adoption step ports the exl3 dequant stream
 // into these two launches (the tile/dequant device functions live in
 // ../quant/exl3_moe_coop_kernel.cuh; the fallback int4 unpack in moe_group_gemv.cu must
-// NOT feed a real pack — README rule), and flips the refusal into a launch. Until then
-// the on-card win of the fused tier attaches to that build, not this one; the python tier, the
-// op-count gate and the semantics fence are already final, so adoption is a kernel-only
-// change behind an untouched call contract.
-//
-// Compile proof (CPU-only host, no GPU context): nvcc -std=c++20 -arch=sm_89 -c with the
-// wheel-exact flag set (torch's four -D__CUDA_NO_* defines + --expt-relaxed-constexpr,
-// -O3 --use_fast_math, -Xcudafe --diag_suppress=177/20012); attribution via
-// cuobjdump --dump-elf-symbols naming the two kernels below.
+// NOT feed a real pack), and flips the refusal into a launch.
 #include "moe_group_ext.cuh"
 
 #include <ATen/cuda/CUDAContext.h>
@@ -44,8 +36,8 @@ void set_reason (const char *fmt, ...) {
 __device__ __forceinline__ float softcap_swiglu (const float g, const float u,
                                                  const float gate_cap, const float up_cap) {
     // The served epilogue, one expression: tanh(g/cap)*cap * sigmoid(g) * (tanh(u/cap)*cap)
-    // (inkling2_loop.py InklingMoE; MOE_COOP_ACT_SOFTCAP in the coop tier agrees — its
-    // elementwise fence priced 7.6e-06 max deviation).
+    // (inkling2_loop.py InklingMoE; MOE_COOP_ACT_SOFTCAP in the coop tier agrees with
+    // this expression).
     return tanhf(g / gate_cap) * gate_cap * (1.0f / (1.0f + expf(-g)))
            * (tanhf(u / up_cap) * up_cap);
 }
@@ -97,8 +89,8 @@ __global__ void moe_group_launch_kernel (const __half *__restrict__ in_,
     const __half *xrow = in_ + (int64_t)token * K_dim;
 
     // Output columns stripe across the block; each thread accumulates fp32 over K_dim
-    // with __half2 loads (scalar-per-thread scaffold: correctness stage; the tiled/mma
-    // form arrives with the exl3 adoption).
+    // with __half2 loads (scalar-per-thread form; the mma form is pending the exl3
+    // wire-in).
     for (int n = col0; n < N_dim; n += GROUP_BLOCK) {
         const __half2 *wg = reinterpret_cast<const __half2 *>(w0 + (int64_t)n * K_dim);
         const __half2 *xu = reinterpret_cast<const __half2 *>(xrow);

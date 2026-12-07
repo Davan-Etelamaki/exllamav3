@@ -118,9 +118,8 @@ def test_second_cap_reaches_every_interpreter():
     # construction (the coop decode kernel's up_cap originates here)
     assert module.count("self.up_cap,") == 3, module.count("self.up_cap,")
     coop_kernel = (EXT / "quant" / "exl3_moe_coop_kernel.cuh").read_text()
-    # The cooperative decode kernel now HAS a softcap branch (it previously ran plain SiLU at
-    # bsz<=MAX_BSZN while prefill applied the caps). It branches on the coop enum, not the
-    # prefill enum literal, which lives in a different translation unit's switch.
+    # The cooperative decode kernel branches on the coop enum, not the prefill enum literal,
+    # which lives in a different translation unit's switch.
     assert "MOE_COOP_ACT_SOFTCAP" in coop_kernel, \
         "the cooperative decode kernel still has no softcap branch"
     assert '"softcap_swiglu"' in module

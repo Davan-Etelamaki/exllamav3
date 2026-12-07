@@ -14,8 +14,8 @@ that is trustworthy from a compile alone, so the fence does two things:
       mock of it: which device attributes the launcher queries, what it opts the kernel into, the
       grid/block/dynamic-smem/stages of the launch, the fp16 outputs the kernel writes, and what it
       refuses. Pins:
-        · the plan for the SERVED geometry (h=24, kvh=8, d=128, rel_extent=1024 — the parent's pack
-          read; 2,048-row chunk over a 63,387-key cache) and its shared-memory arithmetic;
+        · the plan for the SERVED geometry (h=24, kvh=8, d=128, rel_extent=1024; 2,048-row chunk
+          over a 63,387-key cache) and its shared-memory arithmetic;
         · every shape parameter moves its own derived value independently, so nothing is hard-coded
           in the sizing path (h→grid_y, kvh→grp, d→smem+k_steps, rel_extent→band_tiles,
           S→key_tiles, T→grid_x);
@@ -43,14 +43,13 @@ that is trustworthy from a compile alone, so the fence does two things:
       mask, so naming it there is a scope error, not a decline); and the three bindings are pinned
       in bindings.cpp as required.
 
-COMPILE-VERIFY ONLY / PENDING AN ON-CARD RUN, stated plainly: nvcc's acceptance of the PTX forms, the real
-register allocation and occupancy, and any rate on hardware are NOT established here — the wheel
-build and the on-card A/B decide those. What this fence does prove is the arithmetic, the geometry,
-the refusals and the gate.
+This fence proves the arithmetic, the geometry, the refusals and the gate on a CPU mock. It does
+NOT establish nvcc's acceptance of the PTX forms, the real register allocation and occupancy,
+or any rate on hardware — the wheel build and the on-card A/B decide those.
 
 Positive controls: planted defects, each a mutation of the shipped source, must trip the check that
-exists to catch it; the fence REDs on any survivor. Three of them are defects this kernel was
-actually born with or was reviewed for: a key tile that was never primed, a sink term counted once
+exists to catch it; the fence REDs on any survivor. Three reproduce defects fixed during this
+kernel's development: a key tile that was never primed, a sink term counted once
 per lane of the row-group, and the fp16 P·V partial left to carry across key tiles (the 65504
 overflow) — the last one on a fixture whose float64 partial crosses 65504 while
 the promoted one-tile partial stays below it, so the trip cannot be anything but the overflow.
@@ -94,7 +93,7 @@ CU_TXT = KERNEL_CU.read_text(encoding = "utf8")
 FA_BN = int(re.search(r"#define FA_BN\s+(\d+)", CUH_TXT).group(1))
 FA_PV_KEYS = int(re.search(r"constexpr int FA_PV_FP16_KEYS\s*=\s*(\d+)", CUH_TXT).group(1))
 
-# The served attention geometry, from the parent's read of the served pack's config.json
+# The served attention geometry, from the served pack's config.json
 # (24 q heads / 8 kv heads / head_dim 128 / rel_extent 1024 / 24 layers, 20-local + 4-global), and
 # the shapes a 63,387-token ingest presents to the four global layers.
 SERVED = dict(h=24, kvh=8, d=128, ext=1024)
@@ -323,7 +322,7 @@ def oracle_err(f, use_band = True, sink_mult = 1, relative = False):
     """Independent float64 attention: fp32 scores + band, exact mask, softmax over scores ++ sink.
 
     use_band and sink_mult bend the EXPECTATION, not the kernel: with the band removed, or the sink
-    term removed (sink_mult=0) or counted per lane as it was before this kernel was fixed
+    term removed (sink_mult=0) or counted per lane of the row-group instead of once
     (sink_mult=4), the gap must open past tolerance. That is how these checks know they exercise the
     band and the sink denominator instead of agreeing with a degenerate answer.
     relative=True reports the gap against the reference's own magnitude: fp16 STORAGE puts an
@@ -358,13 +357,13 @@ def pv_peaks(f, bn):
 
     p = exp2(s2 - m) in the kernel's own domain (s2 = scores * scale * log2e + bias * log2e), with m
     the running max INCLUDING the current key tile — the kernel computes m_new before it forms p
-    (fa_prefill.cu:361-368), which is what keeps p <= 1 and the fp16 window bounded. Two numbers
+    (inside inkling_fa_prefill_kernel), which is what keeps p <= 1 and the fp16 window bounded. Two numbers
     come out:
       tile_peak  — max |sum of p*v inside ONE key tile|. This is what the SHIPPED kernel holds in
                    fp16: FA_PV_FP16_KEYS = bn = one tile's keys, then promoted to fp32.
       carry_peak — max |the same partial summed across the whole pass with no promotion and no
                    alpha rescale|. This is what a defect that leaves the partial in fp16 across
-                   tiles holds, and the quantity that blows past 65504 at ~63k keys.
+                   tiles holds, and the quantity that can blow past 65504 at long context.
     """
     h, kvh, d, T, S, ext = f["h"], f["kvh"], f["d"], f["T"], f["S"], f["ext"]
     Q = f["Q"].reshape(h, T, d); K = f["K"].reshape(S, kvh, d); V = f["V"].reshape(S, kvh, d)
@@ -814,7 +813,7 @@ finally:
     shutil.rmtree(tmp, ignore_errors = True)
 tripped("pre-sm_80 gate deleted (cp.async issued on Pascal)", caught, why)
 
-# The bound itself, planted. fa_prefill.cu:416-419 promotes the fp16 P·V partial to the fp32 O at
+# The bound itself, planted. inkling_fa_prefill_kernel promotes the fp16 P·V partial to the fp32 O at
 # the end of EVERY key tile, so the partial never covers more than FA_PV_FP16_KEYS = FA_BN = 32
 # keys. The regression this guards against is the opposite: leave the partial in fp16 across
 # key tiles. The fixture below is chosen so the two differ by storage precision ONLY — flat scores

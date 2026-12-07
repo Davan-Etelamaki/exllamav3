@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Census (CPU, measured): how many operations does one decoded token actually issue?
 
-The kernel brief sets the decode target from the pack's own roofline: 1.59 GiB of
-expert weights per batch-1 token ⇒ ≈600 tok/s DRAM floor, measured 14.1 tok/s, and the fix is
-"~10× fewer CUDA operations per token". That target needs a DENOMINATOR measured from the served
+Decode throughput is bounded by the pack's expert-weight DRAM roofline, and the fix is
+measured in CUDA operations per token. That target needs a DENOMINATOR measured from the served
 source, not an estimate. This script counts aten-level operations issued by InklingMoE.forward
 under a TorchDispatchMode, per MoE-layer execution, at the two shapes that matter, and prices the
 tiers the deployment can actually reach.
@@ -16,8 +15,7 @@ Regime and limits, stated because they bound the claim:
   • View/metadata ops (reshape, slice, expand…) do not launch kernels; they are counted separately
     and excluded from the kernel-class total. The classification list is printed, not hidden.
   • 50 executed MoE-layer instances per token pass comes from the pack's loop_config
-    (core_start 6, core_end 18, num_passes 3): 11 outside the core + 13 × 3 (the lead's arithmetic,
-    reused as a constant, not re-derived).
+    (core_start 6, core_end 18, num_passes 3): 11 outside the core + 13 × 3, used as a constant.
 
 Run:  cd <repo> && env -u PYTHONHOME -u PYTHONPATH CUDA_VISIBLE_DEVICES= \
       PYTHONPATH=. python3 tests/cpu/moe_dispatch_opcensus.py
@@ -188,8 +186,8 @@ for rows in (1, 8, 32, 33, 2048):
 
 print("\n== fused tier AS LANDED: absorbs the MoE torch glue names: the "
       "fused=False arm below is the excised per-group reference ==")
-# at::native eager glue is 49.70 % of GPU time and cudaLaunchKernel 10,377,201 calls are
-# 64.0 % of host API time. Most of the MoE dispatch's cost is NOT the expert GEMMs — it is the
+# at::native eager glue dominates GPU time and cudaLaunchKernel dominates host API time.
+# Most of the MoE dispatch's cost is NOT the expert GEMMs — it is the
 # per-group elementwise swiglu and its casts, which are row-independent and can therefore run
 # ONCE over all groups instead of once per group. This prototype mirrors the served op sequence
 # exactly, proves the mirror bit-identical against the served forward, then counts the fused

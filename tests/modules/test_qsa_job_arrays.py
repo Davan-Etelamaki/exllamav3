@@ -1,11 +1,10 @@
 """
 QSAIndexer._job_arrays class cache (value-keyed).
 
-A live py-spy profile (20 s, production decode) put _job_arrays at 7.12% of all samples: the
-generator hands every QSA layer a FRESH CPU tensor per step, so the old (data_ptr, version)
-key missed on every layer of every token (12 layers x 2 pageable H2D copies per token).
-The arrays are a pure function of (seqlens values, bsz, seq, compress_ratio), so the cache
-is now class-level and value-keyed: one build per token, shared by every same-cr layer.
+The generator hands every QSA layer a FRESH CPU tensor per step, so a (data_ptr, version)
+key misses on every layer of every token. The arrays are a pure function of
+(seqlens values, bsz, seq, compress_ratio), so the cache is class-level and value-keyed:
+one build per token, shared by every same-cr layer.
 """
 import math
 

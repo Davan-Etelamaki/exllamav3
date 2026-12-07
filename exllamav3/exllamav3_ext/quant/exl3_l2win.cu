@@ -48,12 +48,10 @@ void exl3_l2win_arm(int device, const L2WinShapes& shapes)
 {
     std::lock_guard<std::mutex> lock(g_l2win_mtx);
     L2WinState& st = g_l2win[device];
-    // A model arms once per attention layer, so the same shapes arrive 24 times for one device.
-    // Re-recording identical shapes must NOT drop the carve: an earlier revision reset carve/carve_tried
-    // on every call, so layer 1's carve was erased by layer 2's arm while the caller still read the
-    // bytes it had been promised, and every decode round on the card answered
-    // "INKLING-L2WIN DECLINED L## stream window: device carve declined". A genuine re-arm with different
-    // shapes still resets, because that is the case where the old window no longer fits the model.
+    // A model arms once per attention layer, so identical shapes repeat per device.
+    // Re-recording identical shapes must keep the carve: callers still hold the bytes they were
+    // promised. A genuine re-arm with different shapes resets, because that is the case where the
+    // old window no longer fits the model.
     if (st.armed && st.shapes.h == shapes.h && st.shapes.kvh == shapes.kvh &&
         st.shapes.d == shapes.d && st.shapes.rel_extent == shapes.rel_extent)
         return;
@@ -104,9 +102,9 @@ size_t exl3_l2win_ctx_carve(int device)
         return 0;
     }
 
-    // The ceiling is a request the device may refuse by being smaller; clamping is why the
-    // SetLimit below cannot fail on size. A card with 96 MB of L2 still gets 49.5 MiB, which is
-    // the comparator's carve, so the two arms stay comparable.
+    // The ceiling is a request the device may refuse by being smaller; clamping to the device's own
+    // L2 is why the SetLimit below cannot fail on size. The carve stays at the reference comparator's
+    // 49.5 MiB so the two arms remain comparable.
     size_t carve = l2win_clamp_carve(L2_CARVE_CEILING_BYTES, size_t(l2_bytes));
     e = cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, carve);
     if (e != cudaSuccess)
@@ -140,12 +138,10 @@ int64_t exl3_l2win_stream(int device, uintptr_t stream, uintptr_t hot_base, int 
     }
     if (!hot_base || rows <= 0)
     {
-        // A zero STREAM HANDLE IS NOT A MISSING HANDLE: torch runs the served decode on the legacy
-        // default stream, whose cudaStream_t is exactly 0 (cudaStreamLegacy). Treating it as absent
-        // refused every round on the card — observed: 24 layers armed at
-        // carve=49.5 MiB, then 24 x "INKLING-L2WIN DECLINED L## stream window: missing stream handle,
-        // hot base or rows" and zero cudaStreamSetAttribute calls. What a round genuinely lacks is a
-        // hot base or a row count; the binding always supplies a real current stream.
+        // A zero stream handle is not a missing handle: the served decode runs on the legacy
+        // default stream, whose cudaStream_t is exactly 0 (cudaStreamLegacy). What a round
+        // genuinely lacks is a hot base or a row count; the binding always supplies a real
+        // current stream.
         set_refusal(st, "missing hot base or rows");
         printf("INKLING-L2WIN DECLINED device=%d: %s\n", device, st.refusal);
         return -1;

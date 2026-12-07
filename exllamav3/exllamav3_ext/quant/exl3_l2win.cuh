@@ -16,14 +16,14 @@
 // router row and the PLE row once each, while the routed-expert weights (≈32 MB of weight reads
 // per decode token on the served pack) stream through the same L2 and evict it. Splitting the two
 // reuse classes — rows persisting on a carved slice, experts evict-first on the default stream —
-// is the Xolotl same-card comparator's split-by-reuse-class; the bytes are the ones a decode step
+// splits L2 by reuse class; the bytes are the ones a decode step
 // touches again on its next token, not the ones it discards.
 //
 // The gate is infer_params.inkling_attn_l2win (default False). Unarmed, exl3_l2win_ctx_carve
 // returns 0 before its first CUDA call and exl3_l2win_stream is never reached, so neither call
 // happens and the served path keeps its own L2 behaviour.
 
-// Xolotl's carve on the same card (RTX 4090: 72 MB L2 total). A ceiling, not a request:
+// Carve ceiling constant, min'd against the device's own L2 by l2win_clamp_carve. A ceiling, not a request:
 // l2win_clamp_carve takes the smaller of this and the device's own L2, so a card with less L2
 // keeps what it has instead of failing the SetLimit. Written as 99/2 MiB to stay an integer
 // constant (49.5 MiB = 51904512 B).
@@ -61,7 +61,7 @@ inline size_t l2win_window_bytes(const L2WinShapes& s, int rows, size_t carve_by
     return bytes < max_window_bytes ? bytes : max_window_bytes;
 }
 
-// Carve the device will accept: the lesser of the requested bytes, the comparator ceiling and the
+// Carve the device will accept: the lesser of the requested bytes, the requested ceiling and the
 // device's own L2. Clamping is the whole contract — a request above L2 must not fail the SetLimit.
 inline size_t l2win_clamp_carve(size_t requested_bytes, size_t device_l2_bytes)
 {

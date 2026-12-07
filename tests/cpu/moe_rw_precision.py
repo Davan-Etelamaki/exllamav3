@@ -6,14 +6,11 @@ Multiply sites (anchored, not line-numbered):
            weight into the expert output before accumulation, located by the string
            'out.index_add_(0, tokens, y.float() *' with w_flat = w.reshape(-1) above it
            (line numbers decay across wiring commits and are deliberately not restamped;
-           the :1160 cite inherited from the design brief NEVER pointed at the
-           served line: at 57c2a847 that number is the coop arena's own
-           out = torch.zeros((rows, h), ...) inside _coop_state — the brief's
-           stale digits landed on new code ("matched some era" is not a verification))
+           only anchor strings checked against the served source are verification.)
   coop:    the half weight is cast back INSIDE the kernel at
-           exl3_moe_coop_kernel.cuh:220 (si.w = __half2float(p.rw[s]), slot load of the B
-           stage) and multiplied against the fp32 partial in the fp32 accumulate at
-           exl3_moe_coop_kernel.cuh:990-993 (o{i} += sj.w * v{i}). This fence's shape —
+           si.w = __half2float(p.rw[s]) in exl3_moe_coop_kernel.cuh (slot load of the B
+           stage) and multiplied against the fp32 partial in the fp32 accumulate
+           o{i} += sj.w * v{i} in the same file. This fence's shape —
            float(carrier(w)) * fp32 partial, fp32 sum — matches that site exactly.
 
 Method: identical seeded renormalised weights (served router lines) and identical per-slot

@@ -217,9 +217,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     // Persisting-L2 window (infer_params.inkling_attn_l2win). arm: records the served shapes and
     // takes the device carve through DevCtx, returning the bytes the device accepted (0 = declined,
     // reason via exl3_l2win_refusal). stream: steers the CURRENT CUDA stream's accesses over the
-    // given row span onto that carve. Torch owns stream creation, so a Python caller cannot hand a
-    // cudaStream_t to a binding; the current stream of the calling thread is the handle the decode
-    // attention actually runs on, including inside `with torch.cuda.stream(s)` and a graph capture.
+    // given row span onto that carve; Torch owns stream creation, so the calling thread's current
+    // stream is the only stream handle available to a Python caller.
     m.def("exl3_l2win_arm", [](int64_t device, int64_t h, int64_t kvh, int64_t d, int64_t rel_extent)
     {
         exl3_l2win_arm((int) device, L2WinShapes { (int) h, (int) kvh, (int) d, (int) rel_extent });
@@ -236,10 +235,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
         return std::string(exl3_l2win_refusal((int) device));
     }, "exl3_l2win_refusal", py::arg("device"));
     // Inkling 2 sm_89 flash-prefill attention (infer_params.inkling_attn_flashprefill): ask for a
-    // pass's plan (every tile, stage and shared-memory number derived from the served shapes and
-    // the device's own limits), then launch it. The launch returns 0 instead of raising when the
-    // pass is not one the kernel serves, so the Python seam falls back to the fused path; the
-    // reason for the last decline is exl3_inkling_fa_reason().
+    // pass's plan (derived from the served shapes and the device's own limits), then launch it.
+    // The launch returns 0 instead of raising when the pass is not one the kernel serves, so the
+    // Python seam falls back to the fused path; exl3_inkling_fa_reason() gives the last decline.
     m.def("exl3_inkling_fa_plan", &exl3_inkling_fa_plan, "exl3_inkling_fa_plan",
           py::arg("h"), py::arg("kvh"), py::arg("d"), py::arg("rel_extent"), py::arg("T"),
           py::arg("S"), py::arg("smem_budget") = 0, py::arg("device") = 0);

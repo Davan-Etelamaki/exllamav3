@@ -263,7 +263,7 @@ def test_conv_history_then_rewind(device, k, seqlen, max_history):
             assert torch.equal(state[s, :, :k], ref), (r, b)
 
 
-# Cuts 21/22: scan_geometry and staged-view memos must be identity-stable within a buffer
+# scan_geometry and staged-view memos must be identity-stable within a buffer
 # generation and must die with every state mutation (set_state_dtype / alloc / free)
 
 @torch.inference_mode()

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Fence: the fused score+bias+mask+softmax epilogue of Inkling 2 global attention (CPU-only).
 
-The cold long-context prefill peak sat in two fp32 planes per query tile inside _attend_one: the
+Cold long-context prefill peaks in two fp32 planes per query tile inside _attend_one: the
 (h, tt, S) relative bias — gathered at full context width, then zeroed everywhere the
-dist < rel_extent mask rejects, 12.7 GiB of mostly-zeros at T=2048 / S=23,055 — and the
-(h, tt, S) scores plane, copied again by the +bias add, again by the -inf mask, again by the
-(S+1) sink concat, again by softmax and again by the fp16 weight cast. This fence executes the
+dist < rel_extent mask rejects — and the (h, tt, S) scores plane, copied again by the
++bias add, again by the -inf mask, again by the (S+1) sink concat, again by softmax and
+again by the fp16 weight cast. This fence executes the
 fused arm (_attend_one_biasfuse, infer_params.inkling_attn_biasfuse) on the SERVED SOURCE — never
 the installed wheel; exllamav3 is never imported, the methods are parsed by AST and compiled into a
 mock world — and pins six contracts:
@@ -13,8 +13,8 @@ mock world — and pins six contracts:
   [1] ORACLE EQUALITY — an independent recomputation of the served definition (full-width gather,
       where, mask, (S+1) softmax) reproduces _attend_one BITWISE wherever the served arm runs its
       one wide matmul (S <= the k-chunk budget), which is what makes the oracle an oracle. The
-      fused arm must agree with that oracle within 1e-4 (fp32 fixtures) — the tolerance the
-      keytile arm's fence carries, two orders above fp32 reassociation drift and ten thousand
+      fused arm must agree with that oracle within 1e-4 (fp32 fixtures) — two orders
+      above fp32 reassociation drift and ten thousand
       times under the fp16 output quantum at |x|~1 (4.88e-4).
   [2] BAND IDENTITY — the eliminated bias plane is replaced by an exact rel_extent-wide band:
       with k = 0 the scores vanish and the output is softmax(bias) @ v, so this arm isolates the
@@ -52,11 +52,10 @@ from collections import Counter, OrderedDict
 
 import torch
 
-# torch 2.14.1+cu130 (the serving venv) exports TorchDispatchMode from torch.utils.
-# _python_dispatch only: torch.utils._context does not exist there and torch.overrides does not
-# re-export it, which is how the first cut of this fence died before it ran a single assertion.
-# The resolver walks the known homes and names them in its failure line, so a torch bump reports
-# the module it wants instead of dying at import.
+# torch 2.14.1+cu130 (the serving venv) exports TorchDispatchMode from torch.utils;
+# torch.utils._context does not exist there and torch.overrides does not
+# re-export it. The resolver walks the known homes and names them in its failure line,
+# so a torch bump reports the module it wants instead of dying at import.
 TorchDispatchMode = None
 for _home in ("torch.utils._python_dispatch", "torch.utils._context", "torch.overrides"):
     try:
@@ -260,8 +259,7 @@ print("[3] traffic census (TorchDispatchMode, CPU): gate OFF vs ON")
 
 class Census(TorchDispatchMode):
     """Per-call ATen census: every op counted; materialised bytes summed over outputs with no
-    _base (a view shares storage somebody already paid for). House method: per-call ATen census,
-    views excluded — the same rule attend_peak_probe.py's PeakTensor uses."""
+    _base (a view shares storage somebody already paid for); views excluded."""
 
     def __init__(self):
         self.ops = Counter()
@@ -349,8 +347,8 @@ check("[4] fused == oracle within tolerance at S=63387 (long-S online equivalenc
 
 # The CONTROL casts the fp16 CARRY between blocks, which is where the overflow hazard lives. One
 # block's own partial cannot overflow: with p <= 1 and ~11k live keys it sits near 0.11 x 11k x |v|,
-# far inside fp16. The carry accumulates the whole cache — that is the quantity that crossed
-# 65504 in the field. The substitution is CUT FROM THE PARSED ARM: ast.unparse renders that
+# far inside fp16. The carry accumulates the whole cache — that is the quantity that can cross
+# 65504. The substitution is CUT FROM THE PARSED ARM: ast.unparse renders that
 # statement on one line, so an anchor copied from the wrapped file text cannot match it.
 _arm = ast.unparse(METHODS["_attend_one_biasfuse"])
 _start = _arm.index("acc = acc * alpha.unsqueeze(-1)")
@@ -388,8 +386,8 @@ orc_one = oracle(fx_one, a_one.rel_extent, a_one.scaling)
 check(f"[4] single-block regime forced at S=63387 (cols {cols_one} >= S)", cols_one >= 63387,
       "cols below S here and this arm would be judging the online path")
 # dtype must FOLLOW THE INPUTS (same-shape contract with _attend_one): the fixture is fp32, so the
-# served-parity dtype here is fp32. Asserting literal float16 against an fp32 fixture checked the
-# fixture's dtype, not the arm's — it REDs a correct arm.
+# served-parity dtype here is fp32. Asserting literal float16 against an fp32 fixture would check
+# the fixture's dtype, not the arm's — it would RED a correct arm.
 srv_one = a_one._attend_one(**fx_one)   # the served body, same fixture: the parity reference
 check("[4] single-block fast path stays finite and mirrors served PV dtype (no rescale needed)",
       bool(torch.isfinite(single_fused).all()) and single_fused.dtype == srv_one.dtype

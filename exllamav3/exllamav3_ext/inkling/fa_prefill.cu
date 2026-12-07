@@ -4,32 +4,30 @@
 //
 // WHICH LAYERS THIS SERVES. The served pack is 20-local / 4-global: local_layer_ids
 // [0,1,2,3,4,6,7,8,9,10,12,13,14,15,16,18,19,20,21,22] with sliding_window_size 1024, and only
-// layers [5, 11, 17, 23] carry unbounded full-context K/V (parent's pack read of the served
-// config.json). At S=63,387 the
-// causal S^2/2 term puts ~86% of prefill attention FLOPs on those four layers, and the (h, rows, S)
-// fp32 bias materialisation the shipped fuse eliminated lived in the same global path. This kernel is
-// therefore wired to the GLOBAL attention path only: the 20 local layers attend a fixed 1024-key band
-// and want a narrow banded path, not a general flash kernel, so a pass that carries a ring-validity
-// mask declines by design (INKLING-FLASHDECLINE) and keeps the fused path it already uses.
+// layers [5, 11, 17, 23] carry unbounded full-context K/V. At long context the causal S^2/2 term
+// puts ~86% of prefill attention FLOPs and the (h, rows, S) fp32 relative-bias materialisation on
+// those four layers, so this kernel is wired to the GLOBAL attention path only: the 20 local
+// layers attend a fixed 1024-key band and want a narrow banded path, not a general flash kernel,
+// so a pass that carries a ring-validity mask declines by design (INKLING-FLASHDECLINE) and keeps
+// the fused path it already uses.
 //
 // Geometry is inherited from this tree's own turing/fa75.cu (BM=64 query rows per block, 4 warps x
 // 16 rows, XOR-swizzled tiles, ldmatrix fragments, the m16n8 fp32 accumulator doubling as the
 // m16n8k8 A fragment), specialised for the served pack's attention — head_dim 128, as its
 // config.json states — with head_dim 256 kept as a second instantiation because fa75's choreography
-// was written for it and a 256-dim Inkling pack would share this kernel. Four changes are the delta:
+// was written for it and a 256-dim Inkling pack would share this kernel. The design:
 //   * the RELATIVE-BIAS BAND folds INSIDE the key-tile loop: one fp32 gather per score element, and
-//     only on tiles that can overlap a row's band (tile predicates below). The (h, rows, S) fp32
-//     plane stays eliminated; nothing per-key reaches memory except the K/V tiles this kernel
+//     only on tiles that can overlap a row's band (tile predicates below). No (h, rows, S) fp32
+//     plane is materialised; nothing per-key reaches memory except the K/V tiles this kernel
 //     streams through shared memory, which is the materialisation traffic the rate is lost to.
-//   * the softmax is the SINK-SEEDED online form the shipped arms use: m = sink * log2e, l = 1,
-//     O = 0, so the (S+1) sink concat stays gone and an all-masked row returns zeros, as
-//     _attend_one_biasfuse and _attend_one_keytile do.
+//   * the softmax is the sink-seeded online form used by _attend_one_biasfuse and
+//     _attend_one_keytile: m = sink * log2e, l = 1,
+//     O = 0, so the (S+1) sink concat stays gone and an all-masked row returns zeros.
 //   * P V accumulates in fp16 only across the FA_PV_FP16_KEYS/8 mma k-steps of ONE key tile (= one
 //     FA_BN-wide tile, 32 keys) and is promoted to the fp32 O accumulators at the tile's end:
 //     p = exp2(s - m) <= 1, so a tile partial is bounded by FA_PV_FP16_KEYS * max|v|, three orders
 //     under fp16's 65504 for a normed V, and the un-normalised growth
-//     (which overflowed at ~63k keys and poisoned every logit) lives
-//     only in fp32. The 2x fp16-accumulate HMMA rate is kept.
+//     lives only in fp32. The 2x fp16-accumulate HMMA rate is kept.
 //   * K and V tiles stream through a cp.async pipeline (2 stages when the SM affords them, 1 when
 //     it does not), so the global round trip overlaps the mma work instead of riding through
 //     registers as it must on sm_75, where cp.async does not exist.
@@ -47,9 +45,9 @@
 // Refusals never crash: fa_prefill_plan declines, inkling_fa_prefill_launch reports, and the Python
 // seam falls back to the fused path behind an INKLING-FLASHDECLINE line.
 //
-// Interface notes for the next reader (pack read and census):
-//   * L2: inkling_attn_l2win is ON in the served config and carves 49.5 MiB of the 4090's 72 MiB of
-//     L2 for the decode row span, so this kernel plans on ~22.5 MiB of ordinary L2 and takes nothing
+// Interface notes for the next reader:
+//   * L2: inkling_attn_l2win is ON in the served config and carves device L2 for the decode row
+//     span, so this kernel plans on the L2 left after the decode carve and takes nothing
 //     on faith from the rest: K and V stream global→shared with cp.async, and correctness does not
 //     change when a reuse misses. Re-read traffic is grid_x × grid_y tiles per pass — halving it is a
 //     scheduling question (larger BM, or a kv-head-major block), not a correctness one.

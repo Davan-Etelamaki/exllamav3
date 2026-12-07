@@ -92,8 +92,7 @@ void em_trampoline()
 }
 
 // One barrier, one generation. The releaser wakes exactly the threads parked on THIS barrier and
-// generation — a block barrier must never release a thread that is waiting for its warp, which is
-// how the first cut of this scheduler deadlocked a single warp at 16 alive threads.
+// generation — a block barrier must never release a thread that is waiting for its warp.
 void em_barrier_wait(Barrier& b, int participants)
 {
     const int self = g_cur;              // g_cur changes under the scheduler: pin our own tid

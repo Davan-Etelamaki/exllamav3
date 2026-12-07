@@ -1,13 +1,11 @@
 """Fence for GatedResidual._tiled_tables memo.
 
-_tiled_tables re-quantized the resident fp16 weights into int8 tables on EVERY
-tiled (prefill-domain) call — ~1.9% of live decode samples (profiled). The
-weights are frozen per model load, so the tables are memoized per site, keyed by
-the source tensors' data_ptr with strong refs held (a rebuilt proj_h/upx_h lands
-on a fresh pointer and misses).
+_tiled_tables would re-quantize the resident fp16 weights into int8 tables on EVERY
+tiled (prefill-domain) call. The weights are frozen per model load, so the tables are
+memoized per site, keyed by the source tensors' data_ptr with strong refs held (a rebuilt
+proj_h/upx_h lands on a fresh pointer and misses).
 
-Regime: unit-level, single-GPU, inference_mode contexts; production-share delta is
-pending until the next live profile readback.
+Regime: unit-level, single-GPU, inference_mode contexts.
 """
 import pytest
 import torch

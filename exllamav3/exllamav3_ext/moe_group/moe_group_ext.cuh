@@ -1,5 +1,5 @@
 // Grouped multi-token expert tier for Inkling 2 MoE (sm_89 first) — the two ext launches
-// the absorption map names: gu (gather + gate/up + fused softcap-swiglu into an fp16
+// for the grouped path: gu (gather + gate/up + fused softcap-swiglu into an fp16
 // act buffer) and down (weighted rows for the single full-order combine python keeps).
 // Served from inkling2_loop.py InklingMoE._grouped_moe behind infer_params.
 // inkling_moe_grouped_ext (default OFF); the regime seam (t == 1, capture) keeps the
@@ -10,13 +10,12 @@
 // kernel — no host roundtrip, no per-group boundaries. The combine stays in python as one
 // full-order index_add_: entries processed in order_all order visit each token's
 // contributions in exactly the per-group loop's sequence (bit-identical CPU; on-card the
-// per-entry rows are fp32-accumulated inside the launch, tests/cpu/
-// inkling_moe_grouped_fence.py executes both arms, policy's installed→patched pair owns
-// the on-card verdict).
+// per-entry rows are fp32-accumulated inside the launch; tests/cpu/
+// inkling_moe_grouped_fence.py executes both arms).
 //
-// Argument names below are FENCED: tests/cpu/inkling_moe_grouped_fence.py [G] re-parses
-// them against moe_coop_plan.GU_CALL_ARGS / DOWN_CALL_ARGS — a signature change must land
-// on both sides or the fence REDs. Constants likewise mirror moe_coop_plan.
+// The argument names below are pinned by tests/cpu/inkling_moe_grouped_fence.py [G],
+// which re-parses them against moe_coop_plan.GU_CALL_ARGS / DOWN_CALL_ARGS — a signature
+// change must land on both sides or that test REDs. Constants likewise mirror moe_coop_plan.
 #ifndef MOE_GROUP_EXT_CUH
 #define MOE_GROUP_EXT_CUH
 

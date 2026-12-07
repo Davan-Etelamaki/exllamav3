@@ -1,11 +1,10 @@
 """
 QSA selection memos must survive inference tensors.
 
-Regression fence for a production load abort: the load-time
-autosplit dummy forward runs under torch.inference_mode(), and inference tensors raise on
-``_version`` ("Inference tensors do not track version counter"), so the memo keys in
-_bt_tables/_job_arrays killed `load_gen` outright. The fix reads the version through
-_memo_ver(), which returns None for an inference tensor and makes the caller skip the memo.
+The load-time autosplit dummy forward runs under torch.inference_mode(), and inference
+tensors raise on ``_version`` ("Inference tensors do not track version counter"), so the
+memos read the version through _memo_ver(), which returns None for an inference tensor and
+makes the caller skip the memo.
 
 The positive control asserts the tensors used here DO raise on a bare _version read -- without
 it a green would only prove the fence was fed a tensor that never exercised the failing regime.
@@ -92,7 +91,7 @@ def test_memo_skipped_for_normal_input_inside_inference_mode(device):
         pair = s._job_arrays(cs, bsz, seq, device)
         # Value-keyed class cache: safe to keep across the pass boundary, and entries are
         # built under inference_mode(False) so warmup can never poison serving with an
-        # inference tensor (the _job_arrays value cache contract).
+        # inference tensor.
         assert not torch.is_inference(pair[0])
 
     # The serving path then gets normal tensors, which are writable in place.

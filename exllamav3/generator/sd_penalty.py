@@ -1,5 +1,5 @@
 """
-SD fast-path penalty support (marker: penalty-fast1).
+SD fast-path penalty support.
 
 The speculative-decoding fast path (generator.py, EXL3_SD_FASTSYNC) pre-launches all
 Wp per-position sampler forwards asynchronously, then reads every sampled token back
@@ -8,28 +8,19 @@ BEFORE any sample exists: position i must see committed_ids ++ draft[j, :i], the
 the serial path feeds position i when every earlier draft token matched (the only
 condition under which position i's sample is used).
 
-The first implementation fed each position a sliding window of the last K =
-sustain_range + decay_range tokens. That is exact only while the penalty kernels
-actually truncate: rep_pen.cu skips past_ids indices older than
-past_len - sustain_range - decay_range (rep_pen.cu:51, :169) and measures distance
-from the row end (rep_pen.cu:58, :176). But default-configured penalties carry
-sustain_range = max_seq_len or int(10e7) — tabbyAPI maps penalty_range there
-(backends/exllamav3/sampler.py from_params) and presets.py keeps the same default —
-so K exceeded the old 4096 window cap, the probe declined, and EVERY request with a
-presence/frequency penalty fell to the serial sampling path with its per-position
-next_token.cpu() (job.py receive_sample) and draft_tokens[j, i].item()
-(generator.py) D2H syncs.
-
-Fix: instead of widening the window, feed each position its EXACT full row. One
+Default-configured penalties carry sustain_range = max_seq_len or int(10e7) (tabbyAPI
+maps penalty_range there — backends/exllamav3/sampler.py from_params; presets.py keeps
+the same default), and the rep_pen kernels truncate at past_len - sustain_range -
+decay_range and measure distance from the row end (rep_pen.cu apply_pres_freq_pens /
+apply_rep_pens), so each position must be fed its EXACT full row, not a window. One
 device buffer holds committed_ids ++ draft[j, :Wp-1]; position i receives the
 contiguous prefix view buf[:n_now + i]. The kernels read past_ids linearly from
-data_ptr() with past_len = size(1) (rep_pen.cu apply_pres_freq_pens /
-apply_rep_pens), so a prefix view is a valid row, and it is byte-identical to the
-serial path's row at position i for ANY sustain_range: same token multiset, same
-distance-from-end for every token, hence bitwise-identical penalty application and
-identical sampler RNG consumption (one rand draw per position, ascending). No window
-cap, no minimum-history guard, no per-position sync — one O(n_now) async D2D copy
-plus one O(Wp) draft copy per round, both enqueued before the sampler launches.
+data_ptr() with past_len = size(1), so a prefix view is a valid row, and it is
+byte-identical to the serial path's row at position i for ANY sustain_range: same
+token multiset, same distance-from-end for every token, hence bitwise-identical
+penalty application and identical sampler RNG consumption (one rand draw per position,
+ascending). Per round: one O(n_now) async D2D copy plus one O(Wp) draft copy, both
+enqueued before the sampler launches; no per-position sync.
 
 probe() decides; build_rows() constructs. Both pure and unit-tested CPU-only:
 tests/generator/test_sd_penalty_fast.py.
@@ -73,7 +64,7 @@ def build_rows(current_device_ids, draft_tokens, j, Wp, buf, n_prev = 0):
     buffer the caller must store back. All copies are async device-to-device; no
     synchronization happens here.
 
-    n_prev (penalty-tail1): the committed prefix length already resident in buf FROM
+    n_prev: the committed prefix length already resident in buf FROM
     THE SAME JOB's previous round. job.current_device_ids is re-uploaded each round
     from the per-job append-only pinned mirror (job.py:1762), so for one job the
     committed history never changes — only extends. When 0 <= n_prev <= n_now and buf

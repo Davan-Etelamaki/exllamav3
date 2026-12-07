@@ -198,11 +198,10 @@ struct BC_GatedDeltaNetSplit
     };
     std::vector<Slot> slots;        // history == false (only seqlen == 1 ever populated)
     std::vector<Slot> slots_hist;   // history == true (kept for layout compat; pool is authoritative)
-    // History slots are POOLED per stage_key. Concurrent jobs sharing a
-    // (bsz, seqlen) own distinct staging buffers; the single slot discarded its captured
-    // graph on every alternation (configure_slot rebuilds Graph). Each distinct stage_key
-    // keeps its own slot+graph; LRU cap HIST_POOL. Vendor callers (stage_key==0 + retag via
-    // set_stage_key) degenerate to churn-equivalent behavior, never wrong-data sharing.
+    // History slots are POOLED per stage_key: concurrent jobs sharing a (bsz, seqlen) own
+    // distinct staging buffers, each distinct stage_key keeps its own slot+graph, LRU-capped
+    // at HIST_POOL. Vendor callers (stage_key==0 + retag via set_stage_key) degenerate to
+    // churn-equivalent behavior, never wrong-data sharing.
     static constexpr int HIST_POOL = 8;
     struct HistEntry { int64_t key = 0; uint64_t use = 0; Slot slot; };
     std::vector<std::vector<HistEntry>> hist_pool;   // [(bsz-1)*MAX_QLEN + (seqlen-1)]

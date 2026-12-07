@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Repro gate for the fused MoE tier — CPU, dispatcher-OPS currency.
 
-The spec fixes what this gate counts and how it decides:
+This gate counts and decides:
   • it counts DISPATCHER OPS (aten ops seen by a TorchDispatchMode, plus pseudo-ops for the ext
     calls a CPU run cannot execute), NOT CUDA launches — a launch census needs a boot;
   • the ext shim carries PRODUCTION values ("carry production values"), so a fused arm that
@@ -29,8 +29,8 @@ Arms, same routing, same inputs, same run:
 
 Family taxonomy is the census's (arith, copies/casts, activations, index_select, cat, scatter/gather,
 scatter_add, ext-tier, router). A family that disappears ENTIRELY from the fused trace without a
-control is reported NO-TELEMETRY, not a win — the CPU rule that mirrors the on-card check
-asks nsys to make after landing.
+control is reported NO-TELEMETRY, not a win — the CPU rule that mirrors the on-card nsys
+launch census.
 
 Run:  cd <repo> && env -u PYTHONHOME -u PYTHONPATH CUDA_VISIBLE_DEVICES= \
       PYTHONPATH=. python3 tests/cpu/moe_fused_dispatch_repro.py
@@ -611,5 +611,5 @@ print(f"MOE FUSED-TIER REPRO GATE GREEN (regime: CPU dispatcher-ops, rows={ROWS}
       + f" per executed MoE layer-pass; "
       f"Bar eager/10 = {bar:.1f} met by the grouped-launch arms only; math bit-identical; "
       f"planted extra-op arms proven to trip. On-card confirmation is still owed: one nsys "
-      f"census after landing, compared against these family ratios.")
+      f"census, compared against these family ratios.")
 raise SystemExit(0)

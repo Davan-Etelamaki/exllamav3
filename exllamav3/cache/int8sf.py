@@ -9,26 +9,12 @@ if TYPE_CHECKING:
     from ..model import Config
 import numpy as np
 
-# Scale-free INT8 KV cache.
-#
-# Background and references (concept attribution; all code here is original):
-# - TensorFold (github.com/ashhart/TensorFold) documents an int8 KV path with a scale stored
-#   per position and K/V head ("XPU_KV_INT8", docs/xpu/README.md), and an fp8 KV path that
-#   stores e4m3 values with one scale per row (docs/optimization-ledger.md). Both keep
-#   per-row scale metadata alongside the quantized values.
-# - Models such as Inkling-2-Mini (huggingface.co/Morrowmake/Inkling-2-Mini-FITQ-2.89bpw-
-#   Morrowmake) declare attention K/V magnitude bounds in their config
-#   ("qk_l2_clip_threshold", "rel_l2_clip_threshold"), i.e. the architecture caps how large
-#   cached K/V elements can grow.
-#
-# When the architecture bounds K/V magnitudes, no per-row scale needs to be stored: one fixed
-# constant scale "bound / 127" describes the whole cache and is carried as host-side metadata
-# only. Storage is then exactly 1 byte per element (half of fp16), with zero scale overhead,
-# versus 1.015625 B/elem for per-head-scaled int8 and 1.5 B/elem for group-quantized int8.
-#
-# Mechanics: quantize-on-write (symmetric fixed-scale round-to-nearest into int8 pages) and
-# dequantize-on-read (int8 * scale -> fp16). The layout mirrors the fp16 cache layer exactly,
-# so page tables, per-instance cache banks and the disk/cpu tiers are unchanged.
+# Scale-free INT8 KV cache: symmetric fixed-scale quantize-on-write into int8 pages and
+# dequantize-on-read (int8 * scale -> fp16). Pack configs declare K/V magnitude bounds
+# ("qk_l2_clip_threshold"), so one fixed constant scale ("bound / 127") carried as
+# host-side metadata is sound and no per-row scale needs storing: exactly 1 byte per
+# element. The layout mirrors the fp16 cache layer, so page tables, per-instance cache
+# banks and the disk/cpu tiers are unchanged.
 # Selected only via "--cache_quant int8sf" (or layer_type=CacheLayer_int8sf); the default
 # cache layer remains CacheLayer_fp16.
 

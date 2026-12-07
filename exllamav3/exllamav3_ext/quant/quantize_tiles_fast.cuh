@@ -6,11 +6,11 @@
 // published in exl3-fast-quant (github.com/MiaAI-Lab/exl3-fast-quant).
 // No code was transplanted; the literal reconstruction math is copied verbatim with citation:
 //
-//   prev_edge = (k << (16 - 2 * K)) | (edge >> K)      // exl3-fast-quant quantize_tiles_kernel.cuh#L490
-//   encoded   = (k << (16 - K)) | edge                  // exl3-fast-quant quantize_tiles_kernel.cuh#L491
+//   prev_edge = (k << (16 - 2 * K)) | (edge >> K)      // exl3-fast-quant quantize_tiles_kernel.cuh
+//   encoded   = (k << (16 - K)) | edge                  // exl3-fast-quant quantize_tiles_kernel.cuh
 //
 // which is algebraically the existing optimized kernel's traceback identity
-// (quantize_tiles_optimized.cuh#L105).
+// (quantize_tiles_optimized.cuh).
 //
 // Concepts adopted: (1) tighter bit-packed history — 2 bits/edge for K = 2, 4 bits/edge
 // for K = 3/4 (the optimized kernel keeps 8 bits/edge for K >= 2), which cuts temp_edges
@@ -103,7 +103,7 @@ void quantize_tiles_fast_kernel
 
     // Decode one pair of consecutive states for candidate k of output pair `out`:
     // MCG/mul1 products advance linearly modulo 2^32 across branch states (existing kernel comment,
-    // quantize_tiles_kernel.cuh#L170), so the per-k step is one add on the products.
+    // quantize_tiles_kernel.cuh), so the per-k step is one add on the products.
     auto decode_pair = [&](uint32_t& p0, uint32_t& p1, int state0) -> half2
     {
         if constexpr (cb == 1)
@@ -305,7 +305,7 @@ void quantize_tiles_fast_kernel
             {
                 const int ri = ring(i, roll);
                 const int branch = branch_at(ri, edge) & (max_q - 1);
-                // Literal reconstruction math, exl3-fast-quant quantize_tiles_kernel.cuh#L490-L491
+                // Literal reconstruction math, exl3-fast-quant quantize_tiles_kernel.cuh
                 const int prev_edge = (branch << (16 - 2 * K)) | (edge >> K);
                 const int encoded = (branch << Kr) | edge;
                 edge = prev_edge;
