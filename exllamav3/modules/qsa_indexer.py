@@ -628,7 +628,7 @@ class QSAIndexer(Module):
             )
             # MAXPOOLS is documentation of the grid height only (unused in the body); a fixed
             # value keeps one compile across chunk lengths
-            _qsa_pool_update_kernel[(bsz, seqlen // cr + 1)](
+            _qsa_pool_update_kernel[(bsz, (seqlen + cr - 2) // cr + 1)](
                 layer.raw_k.view(-1, dk // 2), layer.raw_ks.view(-1, dk // 16),
                 layer.pooled.view(-1, dk), self._norm_w_half("k", dev),
                 rope.inv_freq, bt, seqlens, npr, seqlen,
