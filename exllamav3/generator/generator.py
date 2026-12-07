@@ -13,6 +13,7 @@ from ..constants import PAGE_SIZE
 _REPLAY_DEBUG = os.environ.get("EXL3_REPLAY_DEBUG", "0") == "1"
 _REPLAY_OPT = os.environ.get("EXL3_REPLAY_OPT", "0") == "1"
 _REPLAY_HYST = os.environ.get("EXL3_REPLAY_HYST", "0") == "1"
+_REPLAY_RELAX_VETO = os.environ.get("EXL3_REPLAY_RELAX_VETO", "0") == "1"
 _SD_FASTSYNC = os.environ.get("EXL3_SD_FASTSYNC", "1") == "1"
 # Optional width gate: when > 0, rounds proposing fewer than this many tokens
 # take the serial path; narrow rounds barely amortize the fast path's one
@@ -1886,7 +1887,13 @@ class Generator:
             # the regular drafter over the positions it covers
             ok = (matched >= H if _REPLAY_OPT else matched >= w) and long.shape[-1] == w
             if ok and short is not None and short.shape[-1] and not torch.equal(long[:, :short.shape[-1]], short):
-                ok = False
+                # Past the gate, only the copy's first token must agree with the regular
+                # drafter; later positions are verified individually anyway.
+                if _REPLAY_RELAX_VETO and matched >= 16 and \
+                        getattr(job, "replay_streak", 0) >= self.replay_gate_rounds:
+                    ok = torch.equal(long[:, :1], short[:, :1])
+                else:
+                    ok = False
             fire = fire or ok
             rows.append((ok, short, long))
             widths.append(w if ok else H)
