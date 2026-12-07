@@ -480,7 +480,11 @@ class Qwen4ExpLoopModel(Model):
         # graph alike; stale anchors from a previous step must never leak)
         for key in (KEY_ANCHOR, KEY_PASS_PREV, KEY_PASS_PREV2, KEY_M0):
             params.pop(key, None)
-        return super().prepare_inputs(input_ids, params)
+        return type(self.config).base_model_class().prepare_inputs(self, input_ids, params)
+
+    @override
+    def default_chat_prompt(self, prompt: str, system_prompt: str = None) -> str:
+        return type(self.config).base_model_class().default_chat_prompt(self, prompt, system_prompt)
 
 
 class LoopSeamModule(Module):
