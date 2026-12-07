@@ -15,6 +15,7 @@ _REPLAY_OPT = os.environ.get("EXL3_REPLAY_OPT", "0") == "1"
 _REPLAY_HYST = os.environ.get("EXL3_REPLAY_HYST", "0") == "1"
 _REPLAY_RELAX_VETO = os.environ.get("EXL3_REPLAY_RELAX_VETO", "0") == "1"
 _REPLAY_SKIP_MTP = os.environ.get("EXL3_REPLAY_SKIP_MTP", "0") == "1"
+_REPLAY_BATCH_CAP = os.environ.get("EXL3_REPLAY_BATCH_CAP", "0") == "1"
 _SD_FASTSYNC = os.environ.get("EXL3_SD_FASTSYNC", "1") == "1"
 # Optional width gate: when > 0, rounds proposing fewer than this many tokens
 # take the serial path; narrow rounds barely amortize the fast path's one
@@ -1886,6 +1887,16 @@ class Generator:
         fire = False
         widths = []
         R = self.replay_max_tokens
+        if _REPLAY_BATCH_CAP and R > H and len(jobs) > 1:
+            # Rectangular verification charges full width to every row, so scale the aim by
+            # the fraction of rows that replay; a round where all rows replay keeps the cap.
+            n_replay = 0
+            for job in jobs:
+                if getattr(job, "replay_streak", 0) >= self.replay_gate_rounds or \
+                        (_REPLAY_HYST and _REPLAY_OPT and getattr(job, "replay_cap", 0) > H):
+                    n_replay += 1
+            if 0 < n_replay < len(jobs):
+                R = max(H, R * n_replay // len(jobs))
         for i, job in enumerate(jobs):
             short = draft_tokens[i : i + 1] if draft_tokens is not None else None
             # Per-row bandit width: only rows whose copy gate is open aim past H; the
