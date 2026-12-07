@@ -840,8 +840,7 @@ class CacheLayer_nvfp4(CacheLayer):
     @override
     def get_tensors(self):
         if getattr(self, "sealkv", False) and self.k_mean is not None:
-            return [t for t in (self.k, self.v, self.ks, self.vs, self.k_mean,
-                                self.k_fp16, self.v_fp16, self.page_fp16_slot) if t is not None]
+            return [self.k, self.v, self.ks, self.vs, self.k_mean]
         return [self.k, self.v, self.ks, self.vs]
 
 
