@@ -34,8 +34,6 @@ from ..modules.module import Module
 #: variants (the 35B sidecar releases carry loop_config in ckpt_best.json, so
 #: their BASE config.json still names the stock arch).
 _PLAIN_TO_LOOPED = {
-    "Qwen4ExpForCausalLM": "LoopedQwen4ExpForCausalLM",
-    "Qwen4ExpForConditionalGeneration": "LoopedQwen4ExpForConditionalGeneration",
     "Qwen4MoeForCausalLM": "LoopedQwen4MoeForCausalLM",
     "Qwen4MoeForConditionalGeneration": "LoopedQwen4MoeForConditionalGeneration",
 }
@@ -129,6 +127,7 @@ class Qwen4ExpLoopConfig(Config):
     #: resolves the class by the SAME string via architecture/architectures.py)
     arch_whitelist = ("LoopedQwen4ExpForCausalLM",
                       "LoopedQwen4ExpForConditionalGeneration")
+    loop_model_class = None
 
     @classmethod
     def _base_config_class(cls):
@@ -149,7 +148,7 @@ class Qwen4ExpLoopConfig(Config):
         base = self._base_config_class()
         # Base parse via the stock member config. The stock config hard-asserts
         # its own arch_string; looped checkpoints carry LoopedQwen* strings, so
-        # widen the base check just for this construction, then enforce our
+        # widen the base check JUST for this construction, then enforce OUR
         # whitelist below.
         with open(os.path.join(directory, "config.json"), "r", encoding="utf8") as fh:
             raw_arch = (json.load(fh).get("architectures") or ["<missing>"])[0]
@@ -160,6 +159,12 @@ class Qwen4ExpLoopConfig(Config):
         finally:
             base.arch_string = _orig
         self.__dict__.update(parent.__dict__)
+        for _attr in ("use_moe", "text_cfg", "indexer_defaults"):
+            if hasattr(base, _attr) and _attr not in self.__dict__:
+                setattr(self, _attr, getattr(base, _attr))
+        if self.loop_model_class is not None and isinstance(getattr(self, "model_classes", None), dict):
+            self.model_classes = dict(self.model_classes)
+            self.model_classes["text"] = self.loop_model_class
         if derived_config is not None:
             # Derived-config route (Config.from_directory -> derive_looped_config):
             # the file itself carries the STOCK arch and no loop_config; the base
@@ -223,6 +228,12 @@ class Qwen4ExpLoopConfig(Config):
 
     def loop_layer_spans(self):
         return self.loop_core_start, self.loop_core_end, self.loop_passes
+
+    def __getattr__(self, name: str):
+        base = self._base_config_class()
+        if hasattr(base, name):
+            return getattr(base, name)
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
 
 
 class Qwen4ExpLoopModel(Model):
@@ -528,10 +539,14 @@ class Qwen4ExpLoopCGConfig(Qwen4ExpLoopConfig):
 
 
 Qwen4ExpLoopModel.config_class = Qwen4ExpLoopConfig
+Qwen4ExpLoopConfig.loop_model_class = Qwen4ExpLoopModel
 
 
 class Qwen4ExpLoopCGModel(Qwen4ExpLoopModel):
     config_class = Qwen4ExpLoopCGConfig
+
+
+Qwen4ExpLoopCGConfig.loop_model_class = Qwen4ExpLoopCGModel
 
 
 # ---- Looped Qwen4-35B-A3B (qwen4_moe members) --------------------------------
@@ -567,5 +582,11 @@ class Qwen4MoeLoopModel(Qwen4ExpLoopModel):
     config_class = Qwen4MoeLoopConfig
 
 
+Qwen4MoeLoopConfig.loop_model_class = Qwen4MoeLoopModel
+
+
 class Qwen4MoeLoopCGModel(Qwen4ExpLoopModel):
     config_class = Qwen4MoeLoopCGConfig
+
+
+Qwen4MoeLoopCGConfig.loop_model_class = Qwen4MoeLoopCGModel
