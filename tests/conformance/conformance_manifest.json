@@ -1,0 +1,228 @@
+{
+ "arrays": {
+  "grmix_comb_base": {
+   "dtype": "<f4",
+   "file": "grmix_comb_base.bin",
+   "role": "input",
+   "shape": [
+    24
+   ]
+  },
+  "grmix_comb_collapsed": {
+   "dtype": "<f4",
+   "file": "grmix_comb_collapsed.bin",
+   "role": "golden",
+   "shape": [
+    6,
+    32
+   ]
+  },
+  "grmix_comb_comb": {
+   "dtype": "<f4",
+   "file": "grmix_comb_comb.bin",
+   "role": "golden",
+   "shape": [
+    6,
+    4,
+    4
+   ]
+  },
+  "grmix_comb_fn": {
+   "dtype": "<f4",
+   "file": "grmix_comb_fn.bin",
+   "role": "input",
+   "shape": [
+    24,
+    128
+   ]
+  },
+  "grmix_comb_post": {
+   "dtype": "<f4",
+   "file": "grmix_comb_post.bin",
+   "role": "golden",
+   "shape": [
+    6,
+    4
+   ]
+  },
+  "grmix_comb_scale": {
+   "dtype": "<f4",
+   "file": "grmix_comb_scale.bin",
+   "role": "input",
+   "shape": [
+    3
+   ]
+  },
+  "grmix_id_base": {
+   "dtype": "<f4",
+   "file": "grmix_id_base.bin",
+   "role": "input",
+   "shape": [
+    8
+   ]
+  },
+  "grmix_id_collapsed": {
+   "dtype": "<f4",
+   "file": "grmix_id_collapsed.bin",
+   "role": "golden",
+   "shape": [
+    6,
+    32
+   ]
+  },
+  "grmix_id_fn": {
+   "dtype": "<f4",
+   "file": "grmix_id_fn.bin",
+   "role": "input",
+   "shape": [
+    8,
+    128
+   ]
+  },
+  "grmix_id_post": {
+   "dtype": "<f4",
+   "file": "grmix_id_post.bin",
+   "role": "golden",
+   "shape": [
+    6,
+    4
+   ]
+  },
+  "grmix_id_scale": {
+   "dtype": "<f4",
+   "file": "grmix_id_scale.bin",
+   "role": "input",
+   "shape": [
+    2
+   ]
+  },
+  "grmix_streams": {
+   "dtype": "<f4",
+   "file": "grmix_streams.bin",
+   "role": "input",
+   "shape": [
+    2,
+    3,
+    4,
+    32
+   ]
+  },
+  "nvfp4_dequant": {
+   "dtype": "<f2",
+   "file": "nvfp4_dequant.bin",
+   "role": "golden",
+   "shape": [
+    8,
+    512
+   ]
+  },
+  "nvfp4_packed": {
+   "dtype": "|u1",
+   "file": "nvfp4_packed.bin",
+   "role": "golden",
+   "shape": [
+    8,
+    256
+   ]
+  },
+  "nvfp4_scale": {
+   "dtype": "|u1",
+   "file": "nvfp4_scale.bin",
+   "role": "golden",
+   "shape": [
+    8,
+    32
+   ]
+  },
+  "nvfp4_x": {
+   "dtype": "<f2",
+   "file": "nvfp4_x.bin",
+   "role": "input",
+   "shape": [
+    8,
+    512
+   ]
+  },
+  "pagehash_counter_sample": {
+   "dtype": "|u1",
+   "file": "pagehash_counter_sample.bin",
+   "role": "input",
+   "shape": [
+    16
+   ]
+  },
+  "pagehash_tokens": {
+   "dtype": "<i4",
+   "file": "pagehash_tokens.bin",
+   "role": "input",
+   "shape": [
+    4,
+    64
+   ]
+  }
+ },
+ "fold_params": {
+  "hc_eps": 0.001,
+  "post_eps": 0.001,
+  "post_scale": 2.0,
+  "rms_eps": 1e-06,
+  "sinkhorn_iters": 2
+ },
+ "lattice": {
+  "e2m1_bounds": [
+   0.25,
+   0.75,
+   1.25,
+   1.75,
+   2.5,
+   3.5,
+   5.0
+  ],
+  "e2m1_levels": [
+   0.0,
+   0.5,
+   1.0,
+   1.5,
+   2.0,
+   3.0,
+   4.0,
+   6.0
+  ],
+  "e4m3": {
+   "bias": 7,
+   "emin_normal": -6,
+   "mant_bits": 3,
+   "max": 448.0
+  },
+  "group": 16,
+  "hash_digest_size": 16
+ },
+ "lists": {
+  "pagehash_chain": [
+   "8f806dccc4e91563d4f3f72788f7ad77",
+   "346cb2474a5a5a08dfaa159227129b9b",
+   "daa7522a11e1cfa1149e8e0c3fa9cc97",
+   "d149301d4517df7df43d7d9df934769f"
+  ]
+ },
+ "origin": {
+  "fold_source_sha": {
+   "HyperConnection._mix_identity": "335609482a0843f2ff2571dde2fe60b32c03439110be71688a8ad0733b30cb44",
+   "HyperConnection._mix_unfused": "36229f2ee51989cc05f052ff33dd051d1a8436f2532849e1449282008731d788"
+  },
+  "generated_by": "tests/conformance/gen_golden.py",
+  "numpy": "2.3.5",
+  "python": "3.12.3",
+  "sources": [
+   "exllamav3/cache/nvfp4.py",
+   "exllamav3/generator/pagetable.py",
+   "exllamav3/modules/hyperconnections.py"
+  ],
+  "tip_sha": "b2d8ad62841376215665044ec2b03e129eabcb4e",
+  "torch": "2.13.0+cu130"
+ },
+ "tolerances": {
+  "atol": 4.24483258765207e-06,
+  "rtol": 0.0001
+ }
+}
