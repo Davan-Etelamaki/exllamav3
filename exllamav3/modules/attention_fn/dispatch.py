@@ -1,3 +1,4 @@
+import os
 import torch
 from ...cache import CacheLayer, Cache, CacheLayer_quant, CacheLayer_fp8, CacheLayer_nvfp4, CacheLayer_int8sf
 from .common import AttnArgs, AttnFn
@@ -33,7 +34,9 @@ _NVFP4_ONLINE_MAX_Q = 17
 # fp16-only general backends. The conditions in the online elif below must stay a subset of
 # triton_paged.nvfp4_online_supported: the fp8 pool behind the lane has no packed-page
 # fallback, so a call the lane would decline must not be routed into it.
-_NVFP4_ONLINE_PORT = False
+# EXL3_NVFP4_ONLINE=1 arms the lane for validation runs; any other value (unset
+# included) leaves it off. Default off: no dot26 GPU correctness or latency validation yet.
+_NVFP4_ONLINE_PORT = os.environ.get("EXL3_NVFP4_ONLINE", "") == "1"
 
 # Candidate attn functions in order of preference: the Triton decode/prefill/varlen kernels
 # serve every shape they support (any head_dim <= 512, zero-padded to a power of two), then the
